@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from datetime import UTC
-
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from pytest_homeassistant_custom_component.common import MockConfigEntry
@@ -161,12 +159,14 @@ async def test_weather_entity_available_at_zero_degrees(hass: HomeAssistant) -> 
         )
 
 
-async def test_cams_uv_sensors_created_when_enabled(hass: HomeAssistant) -> None:
-    """CAMS UV enabled → uv_index + uv_index_max_today sensors reporting."""
+async def test_uv_sensors_report_open_meteo_air_quality_data(
+    hass: HomeAssistant,
+) -> None:
+    """UV sensors read the CAMS series merged in by the weather coordinator."""
     entry = MockConfigEntry(
         domain=DOMAIN,
         title="Rainradar",
-        version=4,
+        version=7,
         data={},
         options={
             "locations": [],
@@ -177,73 +177,49 @@ async def test_cams_uv_sensors_created_when_enabled(hass: HomeAssistant) -> None
             "enable_uv": True,
             "enable_warnings": True,
             "enable_air_quality": False,
-            "enable_cams_uv": True,
         },
     )
     entry.add_to_hass(hass)
+    await _setup(hass, entry)
 
-    from datetime import datetime
-
-    from custom_components.rainradar.credentials import async_save_credentials
-
-    await async_save_credentials(
-        hass, entry.entry_id, {"cams_api_token": "user@example.com:secret"}
-    )
-
-    patches = _patch_network()
-    for p in patches.values():
-        p.start()
-    try:
-        assert await hass.config_entries.async_setup(entry.entry_id)
-        await hass.async_block_till_done()
-        runtime = entry.runtime_data
-        cams_coord = runtime.cams_coordinator
-        assert cams_coord is not None
-        now = datetime.now(UTC)
-        # Deterministic "today" slots: 09:00 and 15:00 UTC of the current UTC day.
-        slot1 = now.replace(hour=9, minute=0, second=0, microsecond=0)
-        slot2 = now.replace(hour=15, minute=0, second=0, microsecond=0)
-        cams_coord.data = {
-            "locations": {
-                "zone::zone.home": [
-                    {"ts": slot1.timestamp(), "uv_index": 4.2},
-                    {"ts": slot2.timestamp(), "uv_index": 6.0},
-                ]
-            },
-            "run_time": now.isoformat(),
+    coordinator = entry.runtime_data.weather_coordinator
+    data = dict(coordinator.data or {})
+    locations = {k: dict(v) for k, v in (data.get("locations") or {}).items()}
+    loc = locations["zone::zone.home"]
+    loc.update(
+        {
+            "uv_index": 5.5,
+            "uv_index_max": 7.0,
+            "uv_index_clear_sky": 6.1,
+            "uv_index_clear_sky_max": 7.8,
         }
-        cams_coord.last_update_success = True
-        cams_coord.async_update_listeners()
-        await hass.async_block_till_done()
-    finally:
-        for p in patches.values():
-            p.stop()
+    )
+    data["locations"] = locations
+    coordinator.async_set_updated_data(data)
+    await hass.async_block_till_done()
 
     from homeassistant.helpers import entity_registry as er
 
     registry = er.async_get(hass)
-    uid = "rainradar_zone_home_uv_index"
-    entity_id = registry.async_get_entity_id("sensor", DOMAIN, uid)
-    assert entity_id, f"{uid} missing"
-    state = hass.states.get(entity_id)
-    # uv_index picks the entry nearest 'now' within 3h; before 12:00 UTC that's
-    # the 09:00 slot (4.2), after 18:00 neither slot is within 3h → 'unknown'.
-    now_hour = datetime.now(UTC).hour
-    if now_hour < 12:
-        assert state.state == "4.2"
-    elif now_hour >= 18:
-        assert state.state == "unknown"
-    else:
-        assert state.state == "6.0"
+    expected = {
+        "uv_index": "5.5",
+        "uv_index_max": "7.0",
+        "uv_index_clear_sky": "6.1",
+        "uv_index_clear_sky_max": "7.8",
+    }
+    for key, value in expected.items():
+        uid = f"rainradar_zone_home_{key}"
+        entity_id = registry.async_get_entity_id("sensor", DOMAIN, uid)
+        assert entity_id, f"{uid} missing"
+        assert hass.states.get(entity_id).state == value
 
-    uid_max = "rainradar_zone_home_uv_index_max_today"
-    entity_id_max = registry.async_get_entity_id("sensor", DOMAIN, uid_max)
-    assert entity_id_max, f"{uid_max} missing"
-    state_max = hass.states.get(entity_id_max)
-    assert state_max.state == "6.0"
+    # The CAMS-only max sensor is gone and cleaned up as an orphan.
+    assert registry.async_get_entity_id(
+        "sensor", DOMAIN, "rainradar_zone_home_uv_index_max_today"
+    ) is None
 
 
-async def test_no_cams_or_removed_weathernext_sensors_by_default(
+async def test_no_removed_sensors_by_default(
     hass: HomeAssistant, mock_config_entry
 ) -> None:
     """With everything disabled (default), no optional sensors are created."""
@@ -258,7 +234,7 @@ async def test_no_cams_or_removed_weathernext_sensors_by_default(
         for e in registry.entities.values()
         if e.config_entry_id == mock_config_entry.entry_id
     ]
-    # CAMS is off by default.
+    # The CAMS-only sensor was removed in 0.8.0.
     assert not any("uv_index_max_today" in u for u in all_uids)
     # WeatherNext 3 sensor types were removed in 0.7.0 and must never return.
     for removed in (
@@ -287,6 +263,10 @@ async def test_orphaned_weathernext_entities_are_removed_on_setup(
         "sensor", DOMAIN, "rainradar_zone_home_solar_ghi",
         config_entry=mock_config_entry,
     )
+    cams_orphan = registry.async_get_or_create(
+        "sensor", DOMAIN, "rainradar_zone_home_uv_index_max_today",
+        config_entry=mock_config_entry,
+    )
     keeper = registry.async_get_or_create(
         "sensor", DOMAIN, "rainradar_zone_home_temperature",
         config_entry=mock_config_entry,
@@ -299,5 +279,8 @@ async def test_orphaned_weathernext_entities_are_removed_on_setup(
 
     assert sensor_for("rainradar_zone_home_solar_ghi") is None, (
         f"orphaned entity {orphan.entity_id} should have been removed"
+    )
+    assert sensor_for("rainradar_zone_home_uv_index_max_today") is None, (
+        f"orphaned entity {cams_orphan.entity_id} should have been removed"
     )
     assert sensor_for("rainradar_zone_home_temperature") == keeper.entity_id

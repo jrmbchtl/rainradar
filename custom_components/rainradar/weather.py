@@ -150,6 +150,7 @@ class RainradarWeatherEntity(CoordinatorEntity, WeatherEntity):
         """Cheap content signature of everything a forecast expansion reads."""
         om = self._om_hourly_forecast() or []
         mosmix = self._mosmix_cache or self._mosmix_forecast() or []
+        uv = self._uv_series()
         return (
             len(om),
             om[0].get("ts") if om else None,
@@ -157,7 +158,9 @@ class RainradarWeatherEntity(CoordinatorEntity, WeatherEntity):
             len(mosmix),
             mosmix[0].get("ts") if mosmix else None,
             mosmix[-1].get("ts") if mosmix else None,
-            self._cams_run_time(),
+            len(uv),
+            uv[0].get("ts") if uv else None,
+            uv[-1].get("ts") if uv else None,
             self._forecast_enabled(),
         )
 
@@ -231,9 +234,6 @@ class RainradarWeatherEntity(CoordinatorEntity, WeatherEntity):
 
     @property
     def native_uv_index(self):
-        cams_uv = self._current_cams_uv()
-        if cams_uv is not None:
-            return cams_uv
         if not self._uv_enabled():
             return None
         return self._loc_data().get("uv_index")
@@ -267,42 +267,18 @@ class RainradarWeatherEntity(CoordinatorEntity, WeatherEntity):
             return None
         return radar_coord.data.get("mosmix_by_location", {}).get(self._loc_key)
 
-    def _cams_uv_series(self) -> list[dict] | None:
-        """CAMS all-sky UV hourly series for this location."""
-        runtime = self._entry.runtime_data
-        cams_coord = getattr(runtime, "cams_coordinator", None) if runtime else None
-        if cams_coord is None or not cams_coord.last_update_success or not cams_coord.data:
-            return None
-        series = cams_coord.data.get("locations", {}).get(self._loc_key, [])
-        return series or None
-
-    def _cams_run_time(self) -> str | None:
-        runtime = self._entry.runtime_data
-        cams_coord = getattr(runtime, "cams_coordinator", None) if runtime else None
-        if cams_coord is None or not cams_coord.data:
-            return None
-        return cams_coord.data.get("run_time")
+    def _uv_series(self) -> list[dict]:
+        """CAMS all-sky UV hourly series (from Open-Meteo) for this location."""
+        if not self._uv_enabled():
+            return []
+        series = self._loc_data().get("uv_hourly")
+        return series if isinstance(series, list) else []
 
     def _forecast_enabled(self) -> bool:
         return self._entry.options.get(CONF_ENABLE_FORECAST, True)
 
     def _uv_enabled(self) -> bool:
         return self._entry.options.get(CONF_ENABLE_UV, True)
-
-    def _current_cams_uv(self) -> float | None:
-        series = self._cams_uv_series()
-        if not series:
-            return None
-        now_ts = datetime.now(UTC).timestamp()
-        best = None
-        best_delta = float("inf")
-        for entry in series:
-            delta = abs(entry.get("ts", 0) - now_ts)
-            if delta < best_delta:
-                best_delta = delta
-                best = entry.get("uv_index")
-        # Only trust values within 3h of now.
-        return best if best_delta <= 3 * 3600 else None
 
     def _merged_hourly(self) -> list[dict] | None:
         om = self._om_hourly_forecast()
@@ -436,7 +412,7 @@ class RainradarWeatherEntity(CoordinatorEntity, WeatherEntity):
             return []
         om_daily = self._om_daily_forecast()
         if om_daily:
-            return self._fc_list(om_daily)
+            return self._fc_list(self._apply_uv_to_daily(om_daily))
         mosmix = self._mosmix_forecast()
         if not mosmix:
             return []
@@ -458,7 +434,7 @@ class RainradarWeatherEntity(CoordinatorEntity, WeatherEntity):
                     d["temp_min"] = t
                 if d["temp_max"] is None or t > d["temp_max"]:
                     d["temp_max"] = t
-        result = []
+        raw_daily: list[dict] = []
         for day_key in sorted(daily):
             d = daily[day_key]
             d["ts"] = datetime.strptime(day_key + "T12:00:00+00:00",
@@ -466,39 +442,41 @@ class RainradarWeatherEntity(CoordinatorEntity, WeatherEntity):
             for sentinel in ("temp_min", "temp_max"):
                 if d.get(sentinel) is None:
                     d.pop(sentinel, None)
-            entry = self._fc_to_forecast(d)
-            if entry:
-                result.append(entry)
-        return result
+            raw_daily.append(d)
+        return self._fc_list(self._apply_uv_to_daily(raw_daily))
 
     async def async_forecast_hourly(self) -> list[Forecast] | None:
         if not self._forecast_enabled():
             return []
         merged = self._merged_hourly()
         if merged:
-            merged = self._attach_cams_uv(merged)
+            merged = self._attach_uv(merged)
             return self._fc_list(merged)
         return []
 
-    def _attach_cams_uv(self, entries: list[dict]) -> list[dict]:
+    def _attach_uv(self, entries: list[dict]) -> list[dict]:
         """Return a copy of the forecast with CAMS all-sky UV attached.
 
         Copy-on-write: these dicts are also held by the weather coordinator's
         cached payload and the radar coordinator's MOSMIX result. Mutating them
         in place leaked UV values into unrelated consumers and made the result
-        depend on call order.
+        depend on call order. CAMS values override the GFS-based UV that the
+        forecast endpoint puts into the Open-Meteo hourly entries.
         """
-        series = self._cams_uv_series()
+        series = self._uv_series()
         if not series:
             return entries
         by_hour: dict[int, float] = {}
         for uv in series:
+            value = uv.get("uv_index")
+            if value is None:
+                continue
             dt = datetime.fromtimestamp(uv["ts"], tz=UTC)
-            by_hour[int(dt.replace(minute=0, second=0).timestamp())] = uv["uv_index"]
+            by_hour[int(dt.replace(minute=0, second=0).timestamp())] = value
         result: list[dict] = []
         for entry in entries:
             ts = entry.get("ts")
-            if ts is None or "uv_index" in entry:
+            if ts is None:
                 result.append(entry)
                 continue
             hour_key = int(
@@ -512,12 +490,45 @@ class RainradarWeatherEntity(CoordinatorEntity, WeatherEntity):
                 result.append(entry)
         return result
 
+    def _apply_uv_to_daily(self, entries: list[dict]) -> list[dict]:
+        """Override each daily entry's UV max with the CAMS hourly maximum.
+
+        The daily forecast comes from the forecast endpoint (GFS UV); the
+        CAMS series covers the first five days, so later days keep the
+        Open-Meteo value.
+        """
+        series = self._uv_series()
+        if not series:
+            return entries
+        by_day: dict[str, float] = {}
+        for uv in series:
+            value = uv.get("uv_index")
+            if value is None:
+                continue
+            day = datetime.fromtimestamp(uv["ts"], tz=UTC).strftime("%Y-%m-%d")
+            if value > by_day.get(day, float("-inf")):
+                by_day[day] = value
+        if not by_day:
+            return entries
+        result: list[dict] = []
+        for entry in entries:
+            ts = entry.get("ts")
+            if ts is None:
+                result.append(entry)
+                continue
+            day = datetime.fromtimestamp(ts, tz=UTC).strftime("%Y-%m-%d")
+            if day in by_day:
+                result.append({**entry, "uv_index": by_day[day]})
+            else:
+                result.append(entry)
+        return result
+
     async def async_forecast_twice_daily(self) -> list[Forecast] | None:
         if not self._forecast_enabled():
             return []
         merged = self._merged_hourly()
         if merged:
-            return self._twice_daily_from_hourly(merged)
+            return self._twice_daily_from_hourly(self._attach_uv(merged))
         return []
 
     def _twice_daily_from_hourly(self, hourly: list[dict]) -> list[Forecast]:

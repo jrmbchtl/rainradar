@@ -11,31 +11,12 @@
           "enable_forecast": "MOSMIX-S-Vorhersage aktivieren (stündlich)",
           "enable_uv": "UV-Index aktivieren (Open-Meteo)",
           "enable_warnings": "DWD-Unwetterwarnungen aktivieren",
-          "enable_air_quality": "Luftqualitätsindex aktivieren (Open-Meteo)",
-          "advanced": "Erweitert / Experimentell"
-        },
-        "sections": {
-          "advanced": {
-            "name": "Erweitert / Experimentell",
-            "description": "Optionale Datenquellen, die ein eigenes Konto benötigen. CAMS UV benötigt ein kostenloses ADS-Token (siehe Rainradar-README).",
-            "data": {
-              "enable_cams_uv": "CAMS UV-Index (bewölkt, präzise, global)",
-              "cams_api_token": "ADS-API-Token (siehe README zur Erstellung)",
-              "cams_credentials_status": "Status der CAMS-Zugangsdaten"
-            },
-            "data_description": {
-              "cams_api_token": "Format 'user@host:key'. Leer lassen, um das gespeicherte Token zu behalten."
-            }
-          }
+          "enable_air_quality": "Luftqualitätsindex aktivieren (Open-Meteo)"
         }
       }
     },
     "abort": {
       "single_instance_allowed": "Nur eine Rainradar-Konfiguration ist erlaubt."
-    },
-    "error": {
-      "cams_token_required": "CAMS UV benötigt ein ADS-API-Token.",
-      "invalid_token_format": "Das ADS-Token hat das Format 'user@example.com:geheimnis'."
     }
   },
   "options": {
@@ -49,22 +30,7 @@
           "enable_forecast": "MOSMIX-S-Vorhersage aktivieren (stündlich)",
           "enable_uv": "UV-Index aktivieren (Open-Meteo)",
           "enable_warnings": "DWD-Unwetterwarnungen aktivieren",
-          "enable_air_quality": "Luftqualitätsindex aktivieren (Open-Meteo)",
-          "advanced": "Erweitert / Experimentell"
-        },
-        "sections": {
-          "advanced": {
-            "name": "Erweitert / Experimentell",
-            "description": "Optionale Datenquellen, die ein eigenes Konto benötigen. CAMS UV benötigt ein kostenloses ADS-Token (siehe Rainradar-README).",
-            "data": {
-              "enable_cams_uv": "CAMS UV-Index (bewölkt, präzise, global)",
-              "cams_api_token": "ADS-API-Token (siehe README zur Erstellung)",
-              "cams_credentials_status": "Status der CAMS-Zugangsdaten"
-            },
-            "data_description": {
-              "cams_api_token": "Format 'user@host:key'. Leer lassen, um das gespeicherte Token zu behalten."
-            }
-          }
+          "enable_air_quality": "Luftqualitätsindex aktivieren (Open-Meteo)"
         }
       }
     }

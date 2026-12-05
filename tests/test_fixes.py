@@ -10,7 +10,7 @@ from __future__ import annotations
 from io import BytesIO
 from pathlib import Path
 import time
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 import zipfile
 
 from homeassistant import config_entries
@@ -19,16 +19,13 @@ from homeassistant.data_entry_flow import FlowResultType
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.rainradar.const import (
-    CONF_CREDENTIALS_KEY,
     CONF_ENABLE_AIR_QUALITY,
-    CONF_ENABLE_CAMS_UV,
     CONF_ENABLE_UV,
     CONF_ENABLE_WARNINGS,
     CONF_SCAN_INTERVAL,
     CONF_ZONES,
     DOMAIN,
 )
-from custom_components.rainradar.credentials import async_get_credentials
 from custom_components.rainradar.radar_coordinator import (
     RadarDataCoordinator,
     _sample_frames,
@@ -71,30 +68,13 @@ class _FakeSession:
         return self._responses.pop(0)
 
 
-async def test_user_flow_cams_token_reaches_setup(
+async def test_user_flow_creates_v7_entry_without_secrets(
     hass: HomeAssistant,
 ) -> None:
-    """A1: credentials saved under the flow id must land on the entry id.
-
-    HA 2026.x has no ``ConfigEntry.flow_id``, so the flow records its id in
-    ``entry.data``; setup adopts the secret and strips the handle. Before this
-    fix the token stayed in the flow bucket and the CAMS coordinator was never
-    created even though the user had enabled CAMS.
-    """
+    """The flow no longer stores any credential handle or CAMS options."""
     hass.states.async_set("zone.home", "zoning", {"latitude": 52.47, "longitude": 9.68})
-    token = "user@example.com:secret"
 
-    # HA schedules config-entry setup as soon as the flow creates the entry, so
-    # the network patches must be active before submitting the form.
     patches = _patch_network()
-    patches["cams_fetch"] = patch(
-        "custom_components.rainradar.cams.fetch_cams_uv",
-        new=AsyncMock(return_value={}),
-    )
-    patches["cams_preflight"] = patch(
-        "custom_components.rainradar.cams.preflight",
-        new=AsyncMock(return_value=None),
-    )
     for p in patches.values():
         p.start()
     try:
@@ -111,10 +91,6 @@ async def test_user_flow_cams_token_reaches_setup(
                 "enable_uv": True,
                 CONF_ENABLE_WARNINGS: True,
                 "enable_air_quality": True,
-                "advanced": {
-                    CONF_ENABLE_CAMS_UV: True,
-                    "cams_api_token": token,
-                },
             },
         )
         await hass.async_block_till_done()
@@ -124,15 +100,10 @@ async def test_user_flow_cams_token_reaches_setup(
 
     assert result["type"] == FlowResultType.CREATE_ENTRY
     entry = result["result"]
-    await hass.async_block_till_done()
-    assert entry.runtime_data is not None
-    assert entry.runtime_data.cams_coordinator is not None, (
-        "CAMS enabled but the coordinator was not created"
-    )
-    creds = await async_get_credentials(hass, entry.entry_id)
-    assert creds["cams_api_token"] == token
-    # The non-secret handle is stripped once the secret moved.
-    assert CONF_CREDENTIALS_KEY not in entry.data
+    assert entry.version == 7
+    assert entry.data == {}
+    assert "enable_cams_uv" not in entry.options
+    assert not hasattr(entry.runtime_data, "cams_coordinator")
 
 
 async def test_v5_entry_drops_icon_eu_option(hass: HomeAssistant) -> None:
@@ -159,7 +130,7 @@ async def test_v5_entry_drops_icon_eu_option(hass: HomeAssistant) -> None:
         for p in patches.values():
             p.stop()
 
-    assert entry.version == 6
+    assert entry.version == 7
     assert "enable_icon_eu" not in entry.options
 
 
@@ -364,23 +335,24 @@ def test_enabled_sensor_keys_follows_toggles() -> None:
             CONF_ENABLE_AIR_QUALITY: False,
         },
     )
-    keys = _enabled_sensor_keys(entry, cams_enabled=False)
+    keys = _enabled_sensor_keys(entry)
     assert "uv_index" not in keys
     assert "uv_index_max" not in keys
+    assert "uv_index_clear_sky" not in keys
+    assert "uv_index_clear_sky_max" not in keys
     assert not {"warning_level", "warning_headline", "warning_count"} & keys
     assert "air_quality" not in keys
     assert "temperature" in keys
 
-    with_cams = _enabled_sensor_keys(
+    enabled = _enabled_sensor_keys(
         MockConfigEntry(
             domain=DOMAIN,
-            version=6,
+            version=7,
             data={},
-            options={CONF_ENABLE_CAMS_UV: True},
-        ),
-        cams_enabled=True,
+            options={CONF_ENABLE_UV: True},
+        )
     )
-    assert "uv_index" not in with_cams  # CAMS owns uv_index
+    assert {"uv_index", "uv_index_max", "uv_index_clear_sky"} <= enabled
 
 
 async def test_remove_entry_releases_persistent_state(
@@ -391,7 +363,6 @@ async def test_remove_entry_releases_persistent_state(
 
     from custom_components.rainradar import _FRAMES_PATH_REGISTERED_KEY
     from custom_components.rainradar.const import frames_cache_dir, frames_url_prefix
-    from custom_components.rainradar.credentials import async_save_credentials
 
     entry = MockConfigEntry(
         domain=DOMAIN,
@@ -409,7 +380,6 @@ async def test_remove_entry_releases_persistent_state(
         },
     )
     entry.add_to_hass(hass)
-    await async_save_credentials(hass, entry.entry_id, {"cams_api_token": "u:p"})
     mosmix_store = Store(hass, 1, f"{DOMAIN}_mosmix_{entry.entry_id}", private=True)
     await mosmix_store.async_save({"saved_at": time.time(), "by_location": {}})
 
@@ -441,29 +411,28 @@ async def test_remove_entry_releases_persistent_state(
         getattr(r, "canonical", None) == route
         for r in hass.http.app.router.resources()
     ), "frames route survived entry removal"
-    assert await async_get_credentials(hass, entry.entry_id) == {}
     assert not Path(mosmix_store.path).exists()
 
 
-def test_attach_cams_uv_is_copy_on_write(hass: HomeAssistant) -> None:
+def test_attach_uv_is_copy_on_write(hass: HomeAssistant) -> None:
     """A5/B7: attaching UV must not mutate the cached forecast dicts."""
-    from types import SimpleNamespace
-
     from custom_components.rainradar.weather import RainradarWeatherEntity
 
-    entry = MockConfigEntry(domain=DOMAIN, version=6, data={}, options={})
-    entry.runtime_data = SimpleNamespace(
-        cams_coordinator=SimpleNamespace(
-            last_update_success=True,
-            data={"locations": {"zone::zone.home": [{"ts": 3600.0, "uv_index": 3.5}]}},
-        )
-    )
+    entry = MockConfigEntry(domain=DOMAIN, version=7, data={}, options={})
+    coordinator = MagicMock()
+    coordinator.data = {
+        "locations": {
+            "zone::zone.home": {
+                "uv_hourly": [{"ts": 3600.0, "uv_index": 3.5}],
+            }
+        }
+    }
     entity = RainradarWeatherEntity(
-        MagicMock(), entry, "zone::zone.home", "Home", "home"
+        coordinator, entry, "zone::zone.home", "Home", "home"
     )
     entries = [{"ts": 3600.0, "temperature": 12.5}]
 
-    attached = entity._attach_cams_uv(entries)
+    attached = entity._attach_uv(entries)
 
     assert attached[0]["uv_index"] == 3.5
     assert "uv_index" not in entries[0], "mutated the shared forecast dict"
@@ -471,50 +440,36 @@ def test_attach_cams_uv_is_copy_on_write(hass: HomeAssistant) -> None:
     assert attached[0]["temperature"] == 12.5
 
 
-async def test_legacy_entry_upgrades_and_keeps_cams_token(hass: HomeAssistant) -> None:
-    """End-to-end v4 upgrade: dead options/credentials go, CAMS survives.
-
-    The legacy CAMS token sat in a flow-keyed bucket, so the v5 migration could
-    not see it. Orphan adoption moves the bucket onto the entry id, and the
-    setup-time key strip must then remove the WeatherNext leftovers from it.
-    """
-    from custom_components.rainradar.credentials import async_save_credentials
+async def test_v6_entry_drops_cams_options_and_store(hass: HomeAssistant) -> None:
+    """v6 -> v7: CAMS option keys and the ADS credential store are removed."""
+    from homeassistant.helpers.storage import Store
 
     entry = MockConfigEntry(
         domain=DOMAIN,
         title="Rainradar",
-        version=4,
-        data={},
+        version=6,
+        data={"credentials_key": "legacy-flow-id"},
         options={
             CONF_ZONES: ["zone.home"],
             "device_trackers": [],
             CONF_SCAN_INTERVAL: 600,
-            "enable_weathernext": True,
-            "enable_icon_eu": True,
-            "wn_gcp_project_id": "proj",
-            CONF_ENABLE_CAMS_UV: True,
-            CONF_ENABLE_UV: True,
             "enable_forecast": True,
+            "enable_cams_uv": True,
+            "cams_api_token": "user@example.com:secret",
+            # CAMS was independent of the Open-Meteo UV toggle; migration must
+            # fold it in so the user keeps UV entities.
+            CONF_ENABLE_UV: False,
             CONF_ENABLE_WARNINGS: True,
             "enable_air_quality": True,
         },
     )
     entry.add_to_hass(hass)
-    await async_save_credentials(
-        hass,
-        "legacy-flow-id",
-        {
-            "cams_api_token": "user@example.com:secret",
-            "wn_service_account_info": {"project_id": "proj"},
-            "wn_google_token": {"refresh_token": "stale"},
-        },
+    cred_store = Store(hass, 1, f"{DOMAIN}_credentials", private=True)
+    await cred_store.async_save(
+        {entry.entry_id: {"cams_api_token": "user@example.com:secret"}}
     )
 
     patches = _patch_network()
-    patches["cams_fetch"] = patch(
-        "custom_components.rainradar.cams.fetch_cams_uv",
-        new=AsyncMock(return_value={}),
-    )
     for p in patches.values():
         p.start()
     try:
@@ -524,12 +479,10 @@ async def test_legacy_entry_upgrades_and_keeps_cams_token(hass: HomeAssistant) -
         for p in patches.values():
             p.stop()
 
-    assert entry.version == 6
-    for gone in ("enable_weathernext", "enable_icon_eu", "wn_gcp_project_id"):
-        assert gone not in entry.options, gone
-    assert entry.options[CONF_ENABLE_CAMS_UV] is True
-    assert await async_get_credentials(hass, entry.entry_id) == {
-        "cams_api_token": "user@example.com:secret"
-    }
-    assert entry.runtime_data.cams_coordinator is not None
+    assert entry.version == 7
+    assert "enable_cams_uv" not in entry.options
+    assert "cams_api_token" not in entry.options
+    assert entry.options[CONF_ENABLE_UV] is True
+    assert "credentials_key" not in entry.data
+    assert await cred_store.async_load() is None
     assert entry.runtime_data.locations

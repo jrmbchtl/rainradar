@@ -15,8 +15,6 @@
   "loggers": [
     "custom_components.rainradar"
   ],
-  "requirements": [
-    "cdsapi>=0.7.0"
-  ],
-  "version": "0.7.0"
+  "requirements": [],
+  "version": "0.8.0"
 }

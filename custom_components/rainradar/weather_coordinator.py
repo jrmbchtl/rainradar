@@ -19,6 +19,7 @@ from .const import (
     CDC_10MIN_PRODUCTS,
     CDC_DAILY_PRODUCTS,
     CDC_HOURLY_PRODUCTS,
+    CONF_ENABLE_UV,
     CONF_SCAN_INTERVAL,
     DAILY_OBS_SCAN_INTERVAL,
     DEFAULT_SCAN_INTERVAL,
@@ -27,12 +28,13 @@ from .const import (
     DWD_CDC_DAILY,
     DWD_CDC_HOURLY,
     HOURLY_OBS_SCAN_INTERVAL,
+    UV_SCAN_INTERVAL,
     WW_CODE_TO_TEXT,
     apparent_temperature,
     resolve_condition,
     resolve_location_specs,
 )
-from .openmeteo import fetch_openmeteo_weather
+from .openmeteo import fetch_openmeteo_uv, fetch_openmeteo_weather
 from .station_mapping import DWDStation, fetch_stations, find_nearest_stations
 
 _LOGGER = logging.getLogger(__name__)
@@ -65,6 +67,9 @@ class WeatherDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._stations_fetched = bool(stations)
         self._stations_lock = asyncio.Lock()
         self._uv_max_date: dict[str, date] = {}
+        # CAMS UV comes from Open-Meteo's air-quality endpoint, which updates
+        # a few times per day; no need to re-request it on every 10-min tick.
+        self._uv_cache: dict[str, tuple[float, dict]] = {}
         self._health_state = True
         self._last_warning_ts: float = 0
         # HTTP body cache for the CDC zips. 10-min "now" files change every
@@ -92,6 +97,25 @@ class WeatherDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._stations.extend(fetched)
                 self._stations_fetched = True
         return self._stations
+
+    async def _fetch_uv(self, loc) -> tuple[str, dict | None]:
+        """Return this location's CAMS UV payload, cached for an hour.
+
+        On failure the previous payload is reused so a transient Open-Meteo
+        hiccup does not blank the UV sensors.
+        """
+        now = time.time()
+        cached = self._uv_cache.get(loc.loc_key)
+        if cached is not None and (now - cached[0]) < UV_SCAN_INTERVAL:
+            return loc.loc_key, cached[1]
+        try:
+            data = await fetch_openmeteo_uv(self._session, loc.latitude, loc.longitude)
+        except Exception:
+            data = None
+        if data:
+            self._uv_cache[loc.loc_key] = (now, data)
+            return loc.loc_key, data
+        return loc.loc_key, cached[1] if cached is not None else None
 
     async def _get_zip_text(self, base_url: str, path: str, filename: str) -> str | None:
         url = f"{base_url}/{path}/{filename}"
@@ -331,6 +355,16 @@ class WeatherDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 loc_key, result = await task
                 om_results[loc_key] = result
 
+            # CAMS UV from the air-quality endpoint (hourly cadence).
+            uv_results: dict[str, dict | None] = {}
+            if self.entry.options.get(CONF_ENABLE_UV, True):
+                uv_tasks = [
+                    asyncio.create_task(self._fetch_uv(loc)) for loc in location_specs
+                ]
+                for task in asyncio.as_completed(uv_tasks):
+                    loc_key, result = await task
+                    uv_results[loc_key] = result
+
             for loc_key in result_locations:
                 loc = result_locations[loc_key]
                 top_ids = location_top_stations.get(loc_key, [])
@@ -363,6 +397,21 @@ class WeatherDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     if "pressure" in om_data:
                         loc["pressure"] = om_data["pressure"]
 
+                # CAMS UV (same data as the former ADS download) overrides the
+                # GFS-based UV in the forecast payload when available.
+                uv_data = uv_results.get(loc_key)
+                if uv_data:
+                    for key in (
+                        "uv_index",
+                        "uv_index_clear_sky",
+                        "uv_index_max",
+                        "uv_index_clear_sky_max",
+                    ):
+                        if uv_data.get(key) is not None:
+                            loc[key] = uv_data[key]
+                    if uv_data.get("uv_hourly"):
+                        loc["uv_hourly"] = uv_data["uv_hourly"]
+
                 # Compute condition via priority chain
                 if "weather_code" in loc and loc["weather_code"] is not None:
                     dwd_ww = int(loc["weather_code"])
@@ -389,8 +438,14 @@ class WeatherDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 wc = loc.get("weather_code")
                 loc["weather_code_text"] = WW_CODE_TO_TEXT.get(int(wc)) if wc is not None else None
 
-                # UV max — only update once per day
-                if om_data and "uv_index_max" in om_data:
+                # UV max fallback from the forecast endpoint (GFS). The
+                # air-quality series above already supplied today's CAMS max,
+                # so only fill the gap when that request failed.
+                if (
+                    om_data
+                    and "uv_index_max" in om_data
+                    and loc.get("uv_index_max") is None
+                ):
                     today = datetime.now(UTC).date()
                     if self._uv_max_date.get(loc_key) != today:
                         loc["uv_index_max"] = om_data["uv_index_max"]
@@ -454,8 +509,6 @@ class WeatherDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             break
 
                 # Defaults for fields that are often None in the data
-                if loc.get("uv_index") is None:
-                    loc["uv_index"] = 0
                 if loc.get("fresh_snow") is None:
                     loc["fresh_snow"] = 0
                 if loc.get("rain_24h") is None:

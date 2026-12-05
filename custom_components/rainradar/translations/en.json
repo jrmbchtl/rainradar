@@ -11,31 +11,12 @@
           "enable_forecast": "Enable MOSMIX-S forecast (hourly)",
           "enable_uv": "Enable UV index (Open-Meteo)",
           "enable_warnings": "Enable DWD severe weather warnings",
-          "enable_air_quality": "Enable air quality (Open-Meteo)",
-          "advanced": "Advanced / Experimental"
-        },
-        "sections": {
-          "advanced": {
-            "name": "Advanced / Experimental",
-            "description": "Optional data sources that need their own account. CAMS UV requires a free ADS account token (see the Rainradar README).",
-            "data": {
-              "enable_cams_uv": "CAMS all-sky UV index (precise, global)",
-              "cams_api_token": "ADS API token (see README for how to create one)",
-              "cams_credentials_status": "CAMS credentials status"
-            },
-            "data_description": {
-              "cams_api_token": "Format 'user@host:key'. Leave empty to keep the currently stored token."
-            }
-          }
+          "enable_air_quality": "Enable air quality (Open-Meteo)"
         }
       }
     },
     "abort": {
       "single_instance_allowed": "Only one Rainradar configuration is allowed."
-    },
-    "error": {
-      "cams_token_required": "CAMS UV requires an ADS API token.",
-      "invalid_token_format": "The ADS token should look like 'user@example.com:secretkey'."
     }
   },
   "options": {
@@ -49,22 +30,7 @@
           "enable_forecast": "Enable MOSMIX-S forecast (hourly)",
           "enable_uv": "Enable UV index (Open-Meteo)",
           "enable_warnings": "Enable DWD severe weather warnings",
-          "enable_air_quality": "Enable air quality (Open-Meteo)",
-          "advanced": "Advanced / Experimental"
-        },
-        "sections": {
-          "advanced": {
-            "name": "Advanced / Experimental",
-            "description": "Optional data sources that need their own account. CAMS UV requires a free ADS account token (see the Rainradar README).",
-            "data": {
-              "enable_cams_uv": "CAMS all-sky UV index (precise, global)",
-              "cams_api_token": "ADS API token (see README for how to create one)",
-              "cams_credentials_status": "CAMS credentials status"
-            },
-            "data_description": {
-              "cams_api_token": "Format 'user@host:key'. Leave empty to keep the currently stored token."
-            }
-          }
+          "enable_air_quality": "Enable air quality (Open-Meteo)"
         }
       }
     }

@@ -2,9 +2,9 @@
 
 Rainradar is a [Home Assistant](https://www.home-assistant.io/) integration that brings the **Deutscher Wetterdienst (DWD)** rain radar and station data directly into your dashboard. It combines a Python backend with an embedded LitElement + Leaflet frontend card.
 
-No API keys required for the core feature set — all radar and station data comes
-from free DWD sources. The optional CAMS UV source needs its own free account;
-see [CAMS all-sky UV](#cams-all-sky-uv-optional).
+No API keys and no accounts required — radar and station data comes from free
+DWD sources, and the UV index comes from Open-Meteo's free air-quality endpoint
+(which serves the CAMS global UV fields).
 
 ## Features
 
@@ -24,6 +24,7 @@ see [CAMS all-sky UV](#cams-all-sky-uv-optional).
 | DWD GeoServer WMS (`maps.dwd.de`) | `Niederschlagsradar` composite precipitation PNGs (2h past + 2h nowcast), full-extent 1200×900, EPSG:3857, 5-min cadence |
 | DWD CDC OpenData (`opendata.dwd.de`) | Hourly station observations: temperature, humidity, wind, precipitation |
 | DWD station catalog | TU + FF + RR + KL station coordinates for nearest-station matching |
+| Open-Meteo Air Quality API (`air-quality-api.open-meteo.com`) | Hourly UV index (`uv_index`) and clear-sky UV index (`uv_index_clear_sky`) from the CAMS global model, 5-day horizon |
 
 The radar composite is Germany-only, but the integration asks the WMS for a bbox that extends well beyond the German border (longitudes -2…22, latitudes 42…60) so storms rolling in from France / the Atlantic don't hit a hard "cut-off" edge. Outside the German composite coverage the WMS returns transparent pixels and the OSM basemap shows through.
 
@@ -51,21 +52,24 @@ The radar composite is Germany-only, but the integration asks the WMS for a bbox
 4. Optionally pick one or more **device trackers** for dynamic per-location data
 5. Adjust the scan interval (default: 600 seconds, range 60–3600)
 
-## CAMS all-sky UV (optional)
+## UV index
 
-CAMS (Copernicus Atmosphere Monitoring Service) provides a biologically
-effective UV dose that is more accurate than the Open-Meteo UV index, because it
-accounts for the actual atmosphere rather than clear-sky conditions. It is off
-by default.
+The UV index uses the **CAMS global** UV fields (`uvbed` / `uvbedcs`) served by
+Open-Meteo's free [air-quality API](https://open-meteo.com/en/docs/air-quality-api).
+That is the same data the Copernicus ADS delivered, but without an account, an
+API token, `cdsapi`, or a multi-minute queue. The endpoint is polled at most
+once an hour; the last good series is kept if a request fails.
 
-1. Create a free [ADS](https://ads.atmosphere.copernicus.eu/) account.
-2. Copy your API token from your ADS profile page (format
-   `user@example.com:secretkey`).
-3. Open the Rainradar **Configure** dialog, expand **Advanced / Experimental**,
-   tick **CAMS all-sky UV index** and paste the token, then submit.
+The toggle **Enable UV index** (on by default) controls all UV sensors and the
+weather entity's `uv_index`. Available values:
 
-When CAMS UV is enabled it replaces the Open-Meteo `uv_index` sensor (both would
-otherwise use the same unique ID).
+- `uv_index` — current all-sky UV index (nearest hourly step within 3 h)
+- `uv_index_max` — today's maximum all-sky UV index
+- `uv_index_clear_sky` — current clear-sky UV index
+- `uv_index_clear_sky_max` — today's maximum clear-sky UV index
+
+The hourly series is also attached to the weather entity's hourly and daily
+forecasts for the first five days.
 
 ## Troubleshooting
 
@@ -73,10 +77,10 @@ otherwise use the same unique ID).
 Frames are fetched in the background and retried on the next scan interval; the
 `Radar Health` diagnostic sensor reports `off` while fetches fail.
 
-**CAMS UV stays `unknown`.** New ADS runs are published twice a day (00 and 12
-UTC, guaranteed by 10:00 / 22:00 UTC). A fresh token can also take a few minutes
-to activate. The `CAMS credentials status` field in the options dialog shows
-whether a token is stored.
+**UV sensors stay `unknown`.** The Open-Meteo air-quality endpoint occasionally
+lags or rate-limits. The integration keeps the last good series and retries on
+the next hourly fetch; check the Home Assistant log for
+`Open-Meteo UV fetch failed` if values stay empty.
 
 ## Dashboard card
 
@@ -119,6 +123,10 @@ Each configured location creates the following sensors. The `frames` and `statio
 | Wind speed | km/h | `mdi:weather-windy` |
 | Wind direction | ° | `mdi:compass` |
 | Precipitation | mm/h | `mdi:weather-rainy` |
+| UV index | — | `mdi:weather-sunny-alert` |
+| UV index max (today) | — | `mdi:weather-sunny-alert` |
+| UV index clear sky | — | `mdi:weather-sunny-alert` |
+| UV index clear sky max (today) | — | `mdi:weather-sunny-alert` |
 | Condition | — | `mdi:weather-cloudy` |
 
 ### Integration-level sensors
@@ -131,7 +139,7 @@ Each configured location creates the following sensors. The `frames` and `statio
 
 ## Weather entity
 
-A `weather.rainradar_<location_name>` entity is exposed per location. Hourly forecast entries merge MOSMIX-S over Open-Meteo, and daily/twice-daily forecasts come from Open-Meteo; entries without a DWD weather code get a condition derived from precipitation, cloud cover and temperature. When CAMS UV is enabled its all-sky UV index feeds the forecast's UV values. The current condition is derived from the latest observation.
+A `weather.rainradar_<location_name>` entity is exposed per location. Hourly forecast entries merge MOSMIX-S over Open-Meteo, and daily/twice-daily forecasts come from Open-Meteo; entries without a DWD weather code get a condition derived from precipitation, cloud cover and temperature. The CAMS all-sky UV series from Open-Meteo feeds `native_uv_index` and the forecast's UV values. The current condition is derived from the latest observation.
 
 ## Development
 

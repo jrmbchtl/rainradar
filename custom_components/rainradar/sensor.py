@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from datetime import UTC
 from typing import Any
 
 from homeassistant.components.sensor import SensorEntity, SensorEntityDescription
@@ -36,6 +35,8 @@ from .const import (
     ATTR_TEMPERATURE,
     ATTR_TEMPERATURE_FORECAST,
     ATTR_UV_INDEX,
+    ATTR_UV_INDEX_CLEAR_SKY,
+    ATTR_UV_INDEX_CLEAR_SKY_MAX,
     ATTR_UV_INDEX_MAX,
     ATTR_VISIBILITY,
     ATTR_WARNING_COUNT,
@@ -82,6 +83,8 @@ SENSOR_KEY_MAP = {
     "apparent_temperature": ATTR_APPARENT_TEMPERATURE,
     "uv_index": ATTR_UV_INDEX,
     "uv_index_max": ATTR_UV_INDEX_MAX,
+    "uv_index_clear_sky": ATTR_UV_INDEX_CLEAR_SKY,
+    "uv_index_clear_sky_max": ATTR_UV_INDEX_CLEAR_SKY_MAX,
     "condition": ATTR_CONDITION,
     "station_name": ATTR_STATION_NAME,
     "station_id": ATTR_STATION_ID,
@@ -108,6 +111,7 @@ OPTIONAL_SENSORS = (
     "visibility", "weather_code", "weather_code_text",
     "apparent_temperature",
     "uv_index", "uv_index_max",
+    "uv_index_clear_sky", "uv_index_clear_sky_max",
     "rain_2h_total",
     "warning_level", "warning_headline", "warning_count",
     "ozone",
@@ -116,25 +120,24 @@ OPTIONAL_SENSORS = (
 )
 DEBUG_STATION_SENSORS = ("station_name", "station_id", "station_distance")
 
-# CAMS all-sky UV sensors (actual UV only — no clear-sky).
-CAMS_UV_SENSORS = ("uv_index", "uv_index_max_today")
-
-
-def _enabled_sensor_keys(entry: ConfigEntry, cams_enabled: bool) -> set[str]:
+def _enabled_sensor_keys(entry: ConfigEntry) -> set[str]:
     """Return the per-location sensor keys that are both useful and enabled.
 
     Creating every optional sensor unconditionally produced ~30 entities per
     location, most of them permanently ``unknown`` because the user had
-    disabled the source (UV, warnings, air quality) or because CAMS owns UV.
+    disabled the source (UV, warnings, air quality).
     """
     keys = set(CORE_SENSORS) | set(OPTIONAL_SENSORS)
     options = entry.options
-    if cams_enabled:
-        # CAMS owns uv_index; its own sensors are added separately.
-        keys.discard("uv_index")
     if not options.get(CONF_ENABLE_UV, True):
-        keys.discard("uv_index")
-        keys.discard("uv_index_max")
+        keys.difference_update(
+            {
+                "uv_index",
+                "uv_index_max",
+                "uv_index_clear_sky",
+                "uv_index_clear_sky_max",
+            }
+        )
     if not options.get(CONF_ENABLE_WARNINGS, True):
         keys.difference_update(
             {"warning_level", "warning_headline", "warning_count"}
@@ -178,8 +181,7 @@ async def async_setup_entry(
     )
 
     location_specs = runtime.locations or resolve_location_specs(hass, entry)
-    cams_coord = getattr(runtime, "cams_coordinator", None)
-    enabled_keys = _enabled_sensor_keys(entry, cams_coord is not None)
+    enabled_keys = _enabled_sensor_keys(entry)
     for loc in location_specs:
         for sensor_key in CORE_SENSORS + OPTIONAL_SENSORS:
             if sensor_key not in enabled_keys:
@@ -219,29 +221,6 @@ async def async_setup_entry(
                 )
             )
 
-        # Experimental packages (CAMS UV) — created only when its coordinator
-        # exists in runtime_data.
-        if cams_coord is not None:
-            for sensor_key in CAMS_UV_SENSORS:
-                desc = SENSOR_TYPES.get(sensor_key, {})
-                entities.append(
-                    RainradarCamsSensor(
-                        cams_coord,
-                        entry,
-                        loc.loc_key,
-                        loc.name,
-                        loc.slug,
-                        SensorEntityDescription(
-                            key=f"{sensor_key}_{loc.slug}",
-                            name=f"{loc.name} {sensor_key.replace('_', ' ').title()}",
-                            native_unit_of_measurement=desc.get("unit"),
-                            icon=desc.get("icon"),
-                            device_class=desc.get("device_class"),
-                            state_class=desc.get("state_class"),
-                        ),
-                        sensor_key,
-                    )
-                )
         for sensor_key in DEBUG_STATION_SENSORS:
             desc = SENSOR_TYPES[sensor_key]
             entities.append(
@@ -310,6 +289,8 @@ def _cleanup_deprecated_entities(hass: HomeAssistant, slugs: list[str]) -> None:
             "rain_risk_24h",
             "frost_risk_24h",
             "heat_risk_24h",
+            # CAMS sensor, replaced in 0.8.0 by the uv_index_max sensor.
+            "uv_index_max_today",
         ):
             unique_id = f"{DOMAIN}_{slug}_{old_key}"
             entity_id = registry.async_get_entity_id("sensor", DOMAIN, unique_id)
@@ -667,82 +648,3 @@ class RainradarHealthSensor(CoordinatorEntity, SensorEntity):
             "last_update_success": self.coordinator.last_update_success,
             "health_state": getattr(self.coordinator, "health_state", True),
         }
-
-
-def _hourly_value_at(entries: list[dict], key: str, max_age_h: float = 2.0) -> float | None:
-    """Return the value of `key` at the hourly entry closest to now."""
-    from datetime import datetime as _dt
-
-    if not entries:
-        return None
-    now_ts = _dt.now(UTC).timestamp()
-    best = None
-    best_delta = float("inf")
-    for entry in entries:
-        delta = abs(entry.get("ts", 0) - now_ts)
-        if delta < best_delta:
-            best_delta = delta
-            best = entry
-    if best is None or best_delta > max_age_h * 3600:
-        return None
-    return best.get(key)
-
-
-class RainradarCamsSensor(CoordinatorEntity, SensorEntity):
-    """Per-location all-sky UV index from CAMS (actual conditions)."""
-
-    _attr_has_entity_name = True
-    _unrecorded_attributes = frozenset({"hourly_uv"})
-
-    def __init__(
-        self,
-        coordinator,
-        entry: ConfigEntry,
-        loc_key: str,
-        loc_name: str,
-        slug: str,
-        description: SensorEntityDescription,
-        sensor_key: str,
-    ) -> None:
-        super().__init__(coordinator)
-        self._entry = entry
-        self._loc_key = loc_key
-        self._sensor_key = sensor_key
-        self.entity_description = description
-        self._attr_unique_id = f"{DOMAIN}_{slug}_{sensor_key}"
-        self._attr_device_info = _common_device_info(
-            entry, slug, f"Rainradar {loc_name}", "Weather Station"
-        )
-
-    def _series(self) -> list[dict]:
-        data = self.coordinator.data or {}
-        return data.get("locations", {}).get(self._loc_key, [])
-
-    @property
-    def available(self) -> bool:
-        return self.coordinator.last_update_success and bool(self._series())
-
-    @property
-    def native_value(self):
-        series = self._series()
-        if self._sensor_key == "uv_index":
-            return _hourly_value_at(series, "uv_index", max_age_h=3.0)
-        if self._sensor_key == "uv_index_max_today":
-            from datetime import datetime as _dt
-
-            now = _dt.now(UTC)
-            today0 = now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
-            tomorrow0 = today0 + 86400
-            vals = [
-                e["uv_index"]
-                for e in series
-                if today0 <= e.get("ts", 0) < tomorrow0 and e.get("uv_index") is not None
-            ]
-            return round(max(vals), 1) if vals else None
-        return None
-
-    @property
-    def extra_state_attributes(self) -> dict[str, Any] | None:
-        if self._sensor_key == "uv_index":
-            return {"hourly_uv": self._series()}
-        return None

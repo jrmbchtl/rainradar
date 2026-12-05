@@ -208,6 +208,97 @@ async def fetch_openmeteo_weather(
         return None
 
 
+async def fetch_openmeteo_uv(
+    session: aiohttp.ClientSession,
+    lat: float,
+    lon: float,
+) -> dict | None:
+    """Fetch the hourly UV index from Open-Meteo's air-quality endpoint.
+
+    This endpoint serves the CAMS global ``uvbed``/``uvbedcs`` fields x 40, i.e.
+    the exact quantity the integration used to download from the Copernicus ADS
+    directly — but without an account, ``cdsapi``, a queue or a run-window
+    check. The forecast endpoint's ``uv_index`` is GFS-based and differs from
+    CAMS, so it is only used as a fallback.
+
+    Returns ``uv_hourly`` plus the current values and today's maxima, or None.
+    """
+    try:
+        url = (
+            f"{OPEN_METEO_AIR_QUALITY_BASE}?latitude={lat}&longitude={lon}"
+            f"&hourly=uv_index,uv_index_clear_sky"
+            f"&timezone=UTC&forecast_days=5"
+        )
+        async with asyncio.timeout(15):
+            async with session.get(url) as resp:
+                if resp.status != 200:
+                    _LOGGER.debug("Open-Meteo UV fetch failed: HTTP %s", resp.status)
+                    return None
+                data = await resp.json()
+
+        hourly = data.get("hourly") or {}
+        times = hourly.get("time") or []
+        uv_values = hourly.get("uv_index") or []
+        clear_values = hourly.get("uv_index_clear_sky") or []
+
+        series: list[dict] = []
+        for i, t_str in enumerate(times):
+            uv = uv_values[i] if i < len(uv_values) else None
+            clear = clear_values[i] if i < len(clear_values) else None
+            if uv is None and clear is None:
+                continue
+            try:
+                dt = datetime.fromisoformat(t_str)
+            except (ValueError, TypeError):
+                continue
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=UTC)
+            entry: dict = {"ts": dt.timestamp()}
+            if uv is not None:
+                entry["uv_index"] = round(float(uv), 1)
+            if clear is not None:
+                entry["uv_index_clear_sky"] = round(float(clear), 1)
+            series.append(entry)
+
+        if not series:
+            return None
+
+        result: dict = {"uv_hourly": series}
+
+        now_ts = datetime.now(UTC).timestamp()
+        best = min(series, key=lambda e: abs(e["ts"] - now_ts))
+        if abs(best["ts"] - now_ts) <= 3 * 3600:
+            if "uv_index" in best:
+                result["uv_index"] = best["uv_index"]
+            if "uv_index_clear_sky" in best:
+                result["uv_index_clear_sky"] = best["uv_index_clear_sky"]
+
+        today0 = datetime.now(UTC).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        ).timestamp()
+        tomorrow0 = today0 + 86400
+        today = [e for e in series if today0 <= e["ts"] < tomorrow0]
+        uv_today = [e["uv_index"] for e in today if e.get("uv_index") is not None]
+        clear_today = [
+            e["uv_index_clear_sky"]
+            for e in today
+            if e.get("uv_index_clear_sky") is not None
+        ]
+        if uv_today:
+            result["uv_index_max"] = round(max(uv_today), 1)
+        if clear_today:
+            result["uv_index_clear_sky_max"] = round(max(clear_today), 1)
+
+        return result
+
+    except TimeoutError:
+        _LOGGER.debug("Open-Meteo UV fetch timeout")
+        return None
+    except Exception as exc:
+        _LOGGER.debug("Open-Meteo UV fetch error: %s", exc)
+        return None
+
+
 async def fetch_openmeteo_air_quality(
     session: aiohttp.ClientSession,
     lat: float,

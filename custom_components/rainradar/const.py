@@ -32,18 +32,6 @@ CONF_ENABLE_UV = "enable_uv"
 CONF_ENABLE_WARNINGS = "enable_warnings"
 CONF_ENABLE_AIR_QUALITY = "enable_air_quality"
 
-CONF_ENABLE_CAMS_UV = "enable_cams_uv"
-CONF_CAMS_API_TOKEN = "cams_api_token"
-
-# Config-entry *data* key (not an option, not a secret): the flow id under
-# which the flow stored credentials. ``async_setup_entry`` uses it to move the
-# secret from the flow-keyed bucket to the entry-keyed bucket. HA 2026.x no
-# longer exposes ``ConfigEntry.flow_id``, so the link has to be explicit.
-CONF_CREDENTIALS_KEY = "credentials_key"
-
-# Options-flow section that groups optional/experimental data sources.
-ADVANCED_SECTION = "advanced"
-
 # Option keys that belonged to the removed WeatherNext 3 support. Migration
 # strips them; the sensor cleanup below uses them to remove orphaned entities.
 WEATHERNEXT_OPTION_KEYS = (
@@ -54,12 +42,6 @@ WEATHERNEXT_OPTION_KEYS = (
     "enable_pkg_probability",
     "wn_gcp_project_id",
 )
-WEATHERNEXT_CREDENTIAL_KEYS = (
-    "wn_google_token",
-    "wn_account_email",
-    "wn_service_account_info",
-)
-
 DEFAULT_SCAN_INTERVAL = 600
 # Per-source refresh cadences. The radar coordinator's main loop is clamped to
 # the radar composite cadence (5 min); the expensive/optional sources below are
@@ -90,15 +72,7 @@ DWD_WMS_RADAR_STYLE = "niederschlagsradar"
 DWD_WMS_FORMAT = "image/png"
 DWD_WMS_VERSION = "1.1.1"
 
-INTEGRATION_VERSION = "0.7.0"
-
-CAMS_ADS_URL = "https://ads.atmosphere.copernicus.eu/api"
-CAMS_DATASET = "cams-global-atmospheric-composition-forecasts"
-CAMS_LEADTIME_HOURS = 120
-CAMS_UPDATE_INTERVAL = 7200
-CAMS_RUNS = (0, 12)  # forecast base times (UTC)
-CAMS_AVAILABLE_AT = {0: 10, 12: 22}  # guaranteed availability hours (UTC)
-CAMS_UV_SCALE = 40.0  # uv_bed W/m² → UV index
+INTEGRATION_VERSION = "0.8.0"
 
 ATTR_TEMPERATURE = "temperature"
 ATTR_HUMIDITY = "humidity"
@@ -125,6 +99,8 @@ ATTR_WEATHER_CODE = "weather_code"
 ATTR_APPARENT_TEMPERATURE = "apparent_temperature"
 ATTR_UV_INDEX = "uv_index"
 ATTR_UV_INDEX_MAX = "uv_index_max"
+ATTR_UV_INDEX_CLEAR_SKY = "uv_index_clear_sky"
+ATTR_UV_INDEX_CLEAR_SKY_MAX = "uv_index_clear_sky_max"
 ATTR_CONDITION = "condition"
 ATTR_STATION_NAME = "station_name"
 ATTR_STATION_ID = "station_id"
@@ -283,6 +259,18 @@ SENSOR_TYPES = {
         "device_class": None,
         "state_class": "measurement",
     },
+    "uv_index_clear_sky": {
+        "unit": None,
+        "icon": "mdi:weather-sunny-alert",
+        "device_class": None,
+        "state_class": "measurement",
+    },
+    "uv_index_clear_sky_max": {
+        "unit": None,
+        "icon": "mdi:weather-sunny-alert",
+        "device_class": None,
+        "state_class": "measurement",
+    },
     "condition": {
         "unit": None,
         "icon": "mdi:weather-cloudy",
@@ -365,12 +353,6 @@ SENSOR_TYPES = {
         "unit": "°C",
         "icon": "mdi:thermometer",
         "device_class": "temperature",
-        "state_class": "measurement",
-    },
-    "uv_index_max_today": {
-        "unit": None,
-        "icon": "mdi:weather-sunny",
-        "device_class": None,
         "state_class": "measurement",
     },
 }

@@ -1,6 +1,6 @@
 # Test-only dependencies for the rainradar test suite.
 # The homeassistant pin is the DEV DEVICE version (2026.9.1) used for testing;
-# the minimum version users need is declared in manifest.json (2026.9.0).
+# the minimum version users need is declared in hacs.json (2026.9.0).
 homeassistant==2026.9.1
 pytest>=8.0
 pytest-asyncio>=0.23
@@ -13,8 +13,3 @@ xarray
 scipy
 numpy==2.3.2
 pandas==2.3.3
-# WeatherNext 3 test fixtures are WRITTEN with the real zarr library so
-# tests/test_wnzarr.py can prove the dependency-free reader in wnzarr.py
-# (used in production) decodes real zarr output — including sharding.
-# zarr is a TEST dependency only; nothing the integration ships needs it.
-zarr>=3.0.0

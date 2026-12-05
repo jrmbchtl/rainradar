@@ -4,6 +4,7 @@ import asyncio
 from datetime import UTC, date, datetime, timedelta
 import io
 import logging
+import time
 from typing import Any
 import zipfile
 
@@ -19,11 +20,13 @@ from .const import (
     CDC_DAILY_PRODUCTS,
     CDC_HOURLY_PRODUCTS,
     CONF_SCAN_INTERVAL,
+    DAILY_OBS_SCAN_INTERVAL,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
     DWD_CDC_10MIN,
     DWD_CDC_DAILY,
     DWD_CDC_HOURLY,
+    HOURLY_OBS_SCAN_INTERVAL,
     WW_CODE_TO_TEXT,
     apparent_temperature,
     resolve_condition,
@@ -64,6 +67,11 @@ class WeatherDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._uv_max_date: dict[str, date] = {}
         self._health_state = True
         self._last_warning_ts: float = 0
+        # HTTP body cache for the CDC zips. 10-min "now" files change every
+        # cycle and are never cached; hourly files change hourly and daily
+        # files once a day, so re-downloading + re-decoding them on every
+        # 10-minute radar tick wasted bandwidth and CPU.
+        self._text_cache: dict[str, dict[str, Any]] = {}
 
     @property
     def health_state(self) -> bool:
@@ -87,25 +95,80 @@ class WeatherDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def _get_zip_text(self, base_url: str, path: str, filename: str) -> str | None:
         url = f"{base_url}/{path}/{filename}"
+        if filename.startswith("stundenwerte_"):
+            ttl = HOURLY_OBS_SCAN_INTERVAL
+        elif filename.startswith("tageswerte_"):
+            ttl = DAILY_OBS_SCAN_INTERVAL
+        else:
+            ttl = 0  # 10-min "now" products must always be fresh
+
+        cached = self._text_cache.get(url)
+        if ttl and cached is not None and (time.time() - cached["ts"]) < ttl:
+            return cached["text"]
+
+        # Hourly and daily CDC files are replaced in place, so a conditional
+        # GET against the cached validator avoids re-downloading an unchanged
+        # 100-300 KB zip every cycle (304 is body-less).
+        headers: dict[str, str] = {}
+        if ttl and cached is not None:
+            if cached.get("etag"):
+                headers["If-None-Match"] = cached["etag"]
+            if cached.get("last_modified"):
+                headers["If-Modified-Since"] = cached["last_modified"]
+
         try:
             async with asyncio.timeout(15):
-                async with self._session.get(url) as resp:
+                async with self._session.get(url, headers=headers or None) as resp:
+                    if resp.status == 304 and cached is not None:
+                        cached["ts"] = time.time()
+                        return cached["text"]
                     if resp.status != 200:
+                        _LOGGER.debug(
+                            "CDC product %s returned HTTP %s", filename, resp.status
+                        )
                         return None
                     raw = await resp.read()
+                    etag = resp.headers.get("ETag")
+                    last_modified = resp.headers.get("Last-Modified")
+            text: str | None = None
             with zipfile.ZipFile(io.BytesIO(raw)) as zf:
                 for name in zf.namelist():
                     if name.startswith("produkt_"):
                         raw_text = zf.read(name)
                         for enc in ("utf-8", "latin-1"):
                             try:
-                                return raw_text.decode(enc)
+                                text = raw_text.decode(enc)
+                                break
                             except (UnicodeDecodeError, UnicodeEncodeError):
                                 continue
-                        return raw_text.decode("utf-8", errors="replace")
+                        else:
+                            text = raw_text.decode("utf-8", errors="replace")
+                        break
+        except (TimeoutError, aiohttp.ClientError, zipfile.BadZipFile, OSError) as exc:
+            _LOGGER.debug("CDC product %s fetch failed: %s", filename, exc)
             return None
-        except Exception:
-            return None
+
+        if ttl:
+            self._prune_text_cache()
+            self._text_cache[url] = {
+                "ts": time.time(),
+                "text": text,
+                "etag": etag,
+                "last_modified": last_modified,
+            }
+        return text
+
+    def _prune_text_cache(self) -> None:
+        """Drop expired cache entries so the dict cannot grow without bound."""
+        if len(self._text_cache) < 256:
+            return
+        now = time.time()
+        longest = max(HOURLY_OBS_SCAN_INTERVAL, DAILY_OBS_SCAN_INTERVAL)
+        self._text_cache = {
+            url: entry
+            for url, entry in self._text_cache.items()
+            if (now - entry["ts"]) < longest
+        }
 
     async def _fetch_product(
         self, station_id: str, product: str, source: str = "auto"
@@ -124,35 +187,55 @@ class WeatherDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 return cols_h, keys_h, text
         return [], [], None
 
+    @staticmethod
+    def _parse_last_row(
+        text: str,
+        cols: list[str],
+        keys: list[str],
+        transforms: dict[str, float] | None = None,
+    ) -> dict[str, Any]:
+        """Parse the newest row of a CDC ``;``-separated product file.
+
+        Pairs each requested column with its key *before* resolving header
+        indexes, so a missing column can no longer shift every later key onto
+        the wrong value (the old zip(idxs, keys) logic did exactly that).
+        Negative sentinels (``-999``) are skipped.
+        """
+        lines = text.strip().split("\n")
+        if len(lines) < 2:
+            return {}
+        header_cols = [c.strip() for c in lines[0].split(";")]
+        last = lines[-1].split(";")
+        result: dict[str, Any] = {}
+        for col, key in zip(cols, keys, strict=False):
+            if col not in header_cols:
+                continue
+            idx = header_cols.index(col)
+            if idx >= len(last):
+                continue
+            value = last[idx].strip()
+            if not value or value in ("-999", "999.0", "-999.0"):
+                continue
+            try:
+                raw = float(value)
+            except (ValueError, TypeError):
+                continue
+            if transforms and col in transforms:
+                if raw < 0:
+                    continue
+                raw = raw * transforms[col]
+            result[key] = round(raw, 1)
+        return result
+
     async def _fetch_obs(self, station_id: str) -> dict[str, Any]:
         result: dict = {}
         for product in ("TU", "FF", "RR", "SO"):
             cols, keys, text = await self._fetch_product(station_id, product)
             if text is None:
                 continue
-            try:
-                lines = text.strip().split("\n")
-                if len(lines) < 2:
-                    continue
-                header = lines[0]
-                data_lines = lines[1:]
-                header_cols = [c.strip() for c in header.split(";")]
-                idxs = [header_cols.index(c) for c in cols if c in header_cols]
-                used_keys = keys[:len(idxs)]
-                last = data_lines[-1].split(";")
-                for idx_field, result_key in zip(idxs, used_keys, strict=False):
-                    if idx_field >= len(last):
-                        continue
-                    val = last[idx_field].strip()
-                    if val and val not in ("-999", "999.0", "-999.0"):
-                        try:
-                            result[result_key] = round(float(val), 1)
-                        except (ValueError, TypeError):
-                            pass
-            except Exception as exc:
-                _LOGGER.debug("Parse error for %s: %s", product, exc)
+            result.update(self._parse_last_row(text, cols, keys))
 
-        # DD, CO, VV are hourly-only products (no 10-min equivalent) — fetch once
+        # DD, CO, VV are hourly-only products (no 10-min equivalent).
         for product in ("DD", "CO", "VV"):
             if product not in CDC_HOURLY_PRODUCTS:
                 continue
@@ -161,32 +244,13 @@ class WeatherDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             text = await self._get_zip_text(DWD_CDC_HOURLY, path_h, filename)
             if text is None:
                 continue
-            try:
-                lines = text.strip().split("\n")
-                if len(lines) < 2:
-                    continue
-                header = lines[0]
-                header_cols = [c.strip() for c in header.split(";")]
-                for col, key in zip(cols_h, keys_h, strict=False):
-                    if col in header_cols:
-                        idx = header_cols.index(col)
-                        last = lines[-1].split(";")
-                        if idx < len(last):
-                            val = last[idx].strip()
-                            if val and val not in ("-999", "999.0", "-999.0"):
-                                try:
-                                    raw = float(val)
-                                    if col == "V_V":
-                                        raw = raw / 10.0  # 0.1 km → km
-                                    if col == "N":
-                                        if raw < 0:
-                                            continue
-                                        raw = raw * 12.5  # oktas (0-8) → percent (0-100)
-                                    result[key] = round(raw, 1)
-                                except (ValueError, TypeError):
-                                    pass
-            except Exception as exc:
-                _LOGGER.debug("Parse error for %s: %s", product, exc)
+            # V_V is 0.1 km; N is oktas (0-8) → percent. Only present columns
+            # are multiplied, and a negative value is a sentinel, not data.
+            parsed = self._parse_last_row(
+                text, cols_h, keys_h, {"V_V": 0.1, "N": 12.5}
+            )
+            for key, value in parsed.items():
+                result.setdefault(key, value)
 
         if "wind_speed" in result:
             result["wind_speed"] = round(result["wind_speed"] * 3.6, 1)
@@ -199,30 +263,10 @@ class WeatherDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             text = await self._get_zip_text(DWD_CDC_DAILY, path, filename)
             if text is None:
                 continue
-            try:
-                lines = text.strip().split("\n")
-                if len(lines) < 2:
-                    continue
-                header = lines[0]
-                header_cols = [c.strip() for c in header.split(";")]
-                last = lines[-1].split(";")
-                for col, key in zip(cols, keys, strict=False):
-                    if col in header_cols:
-                        idx = header_cols.index(col)
-                        if idx < len(last):
-                            val = last[idx].strip()
-                            if val and val not in ("-999", "999.0", "-999.0"):
-                                try:
-                                    raw = float(val)
-                                    if col == "NM":
-                                        if raw < 0:
-                                            continue
-                                        raw = raw * 12.5  # oktas (0-8) → percent (0-100)
-                                    result[key] = round(raw, 1)
-                                except (ValueError, TypeError):
-                                    pass
-            except Exception as exc:
-                _LOGGER.debug("Daily parse error for %s: %s", product, exc)
+            # NM is oktas (0-8) → percent.
+            result.update(
+                self._parse_last_row(text, cols, keys, {"NM": 12.5})
+            )
         return result
 
     async def _async_update_data(self) -> dict[str, Any]:

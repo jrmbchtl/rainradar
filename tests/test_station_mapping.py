@@ -16,7 +16,10 @@ from custom_components.rainradar.station_mapping import (
 from tests.conftest import make_station
 
 STATION_LINE = (
-    "00044 20070401 20260905             44     52.9336    8.2370 "
+    # End date must stay far in the future: _is_active() treats a station as
+    # active for 60 days past its "bis" date, so a hardcoded date ages the
+    # fixture out after two months.
+    "00044 20070401 99991231             44     52.9336    8.2370 "
     "Großenkneten                             Niedersachsen"
 )
 CLOSED_STATION_LINE = (

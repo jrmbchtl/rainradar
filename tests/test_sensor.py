@@ -115,7 +115,6 @@ async def test_weather_entity_available_at_zero_degrees(hass: HomeAssistant) -> 
             "device_trackers": [],
             "scan_interval": 600,
             "enable_forecast": True,
-            "enable_icon_eu": False,
             "enable_uv": True,
             "enable_warnings": True,
             "enable_air_quality": False,
@@ -162,118 +161,6 @@ async def test_weather_entity_available_at_zero_degrees(hass: HomeAssistant) -> 
         )
 
 
-async def test_wn_package_sensors_created_when_enabled(hass: HomeAssistant) -> None:
-    """WN3 + packages enabled → package sensors registered and reporting."""
-    entry = MockConfigEntry(
-        domain=DOMAIN,
-        title="Rainradar",
-        version=4,
-        data={},
-        options={
-            "locations": [],
-            "zones": ["zone.home"],
-            "device_trackers": [],
-            "scan_interval": 600,
-            "enable_forecast": True,
-            "enable_icon_eu": False,
-            "enable_uv": True,
-            "enable_warnings": True,
-            "enable_air_quality": False,
-            "enable_weathernext": True,
-            "enable_wn_overlay": True,
-            "enable_pkg_solar": True,
-            "enable_pkg_wind": True,
-            "enable_pkg_probability": True,
-            "enable_cams_uv": False,
-        },
-    )
-    entry.add_to_hass(hass)
-
-    from datetime import datetime
-
-    from custom_components.rainradar.credentials import async_save_credentials
-
-    await async_save_credentials(
-        hass,
-        entry.entry_id,
-        {
-            "wn_google_token": {
-                "refresh_token": "refresh",
-                "client_id": "cid",
-                "client_secret": "secret",
-                "token_uri": "https://oauth2.googleapis.com/token",
-            },
-            "wn_account_email": "user@example.com",
-        },
-    )
-
-    patches = _patch_network()
-    for p in patches.values():
-        p.start()
-    try:
-        assert await hass.config_entries.async_setup(entry.entry_id)
-
-        # Inject WN data directly into the coordinator before sensors read it.
-        await hass.async_block_till_done()
-        runtime = entry.runtime_data
-        wn_coord = runtime.weathernext_coordinator
-        assert wn_coord is not None
-        now = datetime.now(UTC)
-        wn_coord.data = {
-            "locations": {
-                "zone::zone.home": {
-                    "hourly": [
-                        {
-                            "ts": now.timestamp(),
-                            "temperature": 21.0,
-                            "solar_ghi": 480.0,
-                            "solar_direct": 300.0,
-                            "cloud_cover_low": 10.0,
-                            "cloud_cover_mid": 20.0,
-                            "cloud_cover_high": 30.0,
-                            "wind_speed_100m": 36.0,
-                            "wind_direction_100m": 270.0,
-                            "precipitation": 0.2,
-                        }
-                    ],
-                    "hourly_stats": {
-                        "p10": [{"ts": now.timestamp(), "temperature": 19.0}],
-                        "p90": [
-                            {"ts": now.timestamp(), "temperature": 31.0, "precipitation": 0.5}
-                        ],
-                    },
-                }
-            },
-            "init_time": now.isoformat(),
-        }
-        wn_coord.last_update_success = True
-        wn_coord.async_update_listeners()
-        await hass.async_block_till_done()
-    finally:
-        for p in patches.values():
-            p.stop()
-
-    from homeassistant.helpers import entity_registry as er
-
-    registry = er.async_get(hass)
-    for key, expected in (
-        ("solar_ghi", "480.0"),
-        ("solar_direct", "300.0"),
-        ("wind_speed_100m", "36.0"),
-        ("wind_direction_100m", "270.0"),
-        ("cloud_cover_high", "30.0"),
-        ("heat_risk_24h", "100.0"),
-        ("rain_risk_24h", "100.0"),
-    ):
-        uid = f"rainradar_zone_home_{key}"
-        entity_id = registry.async_get_entity_id("sensor", DOMAIN, uid)
-        assert entity_id, f"{uid} missing"
-        state = hass.states.get(entity_id)
-        assert state is not None and state.state == expected, (
-            f"{uid}: {state.state if state else None} != {expected}"
-        )
-
-
 async def test_cams_uv_sensors_created_when_enabled(hass: HomeAssistant) -> None:
     """CAMS UV enabled → uv_index + uv_index_max_today sensors reporting."""
     entry = MockConfigEntry(
@@ -287,11 +174,9 @@ async def test_cams_uv_sensors_created_when_enabled(hass: HomeAssistant) -> None
             "device_trackers": [],
             "scan_interval": 600,
             "enable_forecast": True,
-            "enable_icon_eu": False,
             "enable_uv": True,
             "enable_warnings": True,
             "enable_air_quality": False,
-            "enable_weathernext": False,
             "enable_cams_uv": True,
         },
     )
@@ -358,10 +243,10 @@ async def test_cams_uv_sensors_created_when_enabled(hass: HomeAssistant) -> None
     assert state_max.state == "6.0"
 
 
-async def test_no_wn_or_cams_sensors_by_default(
+async def test_no_cams_or_removed_weathernext_sensors_by_default(
     hass: HomeAssistant, mock_config_entry
 ) -> None:
-    """With everything disabled (default), no package/UV sensors are created."""
+    """With everything disabled (default), no optional sensors are created."""
     mock_config_entry.add_to_hass(hass)
     await _setup(hass, mock_config_entry)
 
@@ -373,6 +258,46 @@ async def test_no_wn_or_cams_sensors_by_default(
         for e in registry.entities.values()
         if e.config_entry_id == mock_config_entry.entry_id
     ]
-    assert not any("solar_ghi" in u for u in all_uids)
-    assert not any("wind_speed_100m" in u for u in all_uids)
-    assert not any("rain_risk_24h" in u for u in all_uids)
+    # CAMS is off by default.
+    assert not any("uv_index_max_today" in u for u in all_uids)
+    # WeatherNext 3 sensor types were removed in 0.7.0 and must never return.
+    for removed in (
+        "solar_ghi",
+        "wind_speed_100m",
+        "rain_risk_24h",
+        "heat_risk_24h",
+    ):
+        assert not any(removed in u for u in all_uids), removed
+
+
+async def test_orphaned_weathernext_entities_are_removed_on_setup(
+    hass: HomeAssistant, mock_config_entry
+) -> None:
+    """Upgrading from 0.6.x must not leave dead WeatherNext sensors behind.
+
+    Their unique IDs are gone from the code, so nothing will ever update them
+    again; the entity registry would keep showing them as unavailable forever.
+    Setup removes them while leaving live entities untouched.
+    """
+    from homeassistant.helpers import entity_registry as er
+
+    mock_config_entry.add_to_hass(hass)
+    registry = er.async_get(hass)
+    orphan = registry.async_get_or_create(
+        "sensor", DOMAIN, "rainradar_zone_home_solar_ghi",
+        config_entry=mock_config_entry,
+    )
+    keeper = registry.async_get_or_create(
+        "sensor", DOMAIN, "rainradar_zone_home_temperature",
+        config_entry=mock_config_entry,
+    )
+
+    await _setup(hass, mock_config_entry)
+
+    def sensor_for(unique_id: str) -> str | None:
+        return registry.async_get_entity_id("sensor", DOMAIN, unique_id)
+
+    assert sensor_for("rainradar_zone_home_solar_ghi") is None, (
+        f"orphaned entity {orphan.entity_id} should have been removed"
+    )
+    assert sensor_for("rainradar_zone_home_temperature") == keeper.entity_id

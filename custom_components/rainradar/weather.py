@@ -20,6 +20,8 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import (
+    CONF_ENABLE_FORECAST,
+    CONF_ENABLE_UV,
     DOMAIN,
     INTEGRATION_VERSION,
     resolve_condition,
@@ -48,7 +50,7 @@ async def async_setup_entry(
     weather_coordinator = runtime.weather_coordinator
     entities: list[WeatherEntity] = []
 
-    location_specs = resolve_location_specs(hass, entry)
+    location_specs = runtime.locations or resolve_location_specs(hass, entry)
     for loc in location_specs:
         entities.append(
             RainradarWeatherEntity(
@@ -69,11 +71,21 @@ class RainradarWeatherEntity(CoordinatorEntity, WeatherEntity):
     _attr_native_wind_speed_unit = UnitOfSpeed.KILOMETERS_PER_HOUR
     _attr_native_visibility_unit = UnitOfLength.KILOMETERS
     _attr_has_entity_name = True
-    _attr_supported_features = (
-        WeatherEntityFeature.FORECAST_DAILY
-        | WeatherEntityFeature.FORECAST_HOURLY
-        | WeatherEntityFeature.FORECAST_TWICE_DAILY
-    )
+
+    @property
+    def supported_features(self) -> WeatherEntityFeature:
+        """Advertise forecast support only while the feature is enabled.
+
+        The toggle used to gate the data but not the capability, so HA kept
+        requesting (and caching) empty forecasts for a disabled feature.
+        """
+        if not self._forecast_enabled():
+            return WeatherEntityFeature(0)
+        return (
+            WeatherEntityFeature.FORECAST_DAILY
+            | WeatherEntityFeature.FORECAST_HOURLY
+            | WeatherEntityFeature.FORECAST_TWICE_DAILY
+        )
 
     def __init__(
         self,
@@ -90,6 +102,9 @@ class RainradarWeatherEntity(CoordinatorEntity, WeatherEntity):
         self._slug = slug
         self._radar_refresh_count = 0
         self._mosmix_cache: list[dict] | None = None
+        self._forecast_signature: tuple[Any, ...] | None = None
+        self._merged_cache: list[dict] | None = None
+        self._merged_cache_signature: tuple[Any, ...] | None = None
         self._attr_unique_id = f"{DOMAIN}_weather_{slug}"
         self._attr_name = loc_name
         self._attr_device_info = {
@@ -115,7 +130,36 @@ class RainradarWeatherEntity(CoordinatorEntity, WeatherEntity):
         if mosmix:
             self._mosmix_cache = mosmix
         self.async_write_ha_state()
-        self.hass.async_create_task(self.async_update_listeners(None))
+
+        # Only tell HA to rebuild the forecast cache when the forecast inputs
+        # actually changed (a new MOSMIX run, new hourly OM data, or a new CAMS
+        # run). Radar ticks every 10 minutes and used to re-expand daily +
+        # hourly + twice-daily forecasts on every one of them. Content-based,
+        # not identity-based: the radar coordinator rebuilds those lists on
+        # every tick, so `id()` would always differ.
+        signature = self._forecast_input_signature()
+        if signature == self._forecast_signature:
+            return
+        self._forecast_signature = signature
+        self._merged_cache_signature = None
+        self.hass.async_create_task(
+            self.async_update_listeners(["daily", "hourly", "twice_daily"])
+        )
+
+    def _forecast_input_signature(self) -> tuple[Any, ...]:
+        """Cheap content signature of everything a forecast expansion reads."""
+        om = self._om_hourly_forecast() or []
+        mosmix = self._mosmix_cache or self._mosmix_forecast() or []
+        return (
+            len(om),
+            om[0].get("ts") if om else None,
+            om[-1].get("ts") if om else None,
+            len(mosmix),
+            mosmix[0].get("ts") if mosmix else None,
+            mosmix[-1].get("ts") if mosmix else None,
+            self._cams_run_time(),
+            self._forecast_enabled(),
+        )
 
     @property
     def available(self) -> bool:
@@ -190,6 +234,8 @@ class RainradarWeatherEntity(CoordinatorEntity, WeatherEntity):
         cams_uv = self._current_cams_uv()
         if cams_uv is not None:
             return cams_uv
+        if not self._uv_enabled():
+            return None
         return self._loc_data().get("uv_index")
 
     @property
@@ -221,22 +267,6 @@ class RainradarWeatherEntity(CoordinatorEntity, WeatherEntity):
             return None
         return radar_coord.data.get("mosmix_by_location", {}).get(self._loc_key)
 
-    def _wn_forecast(self) -> list[dict] | None:
-        """WeatherNext 3 hourly forecast for this location (primary when enabled)."""
-        runtime = self._entry.runtime_data
-        wn_coord = getattr(runtime, "weathernext_coordinator", None) if runtime else None
-        if wn_coord is None or not wn_coord.last_update_success or not wn_coord.data:
-            return None
-        fc = wn_coord.data.get("locations", {}).get(self._loc_key, {}).get("hourly")
-        return fc or None
-
-    def _wn_enabled(self) -> bool:
-        runtime = self._entry.runtime_data
-        return bool(
-            runtime
-            and getattr(runtime, "weathernext_coordinator", None) is not None
-        )
-
     def _cams_uv_series(self) -> list[dict] | None:
         """CAMS all-sky UV hourly series for this location."""
         runtime = self._entry.runtime_data
@@ -245,6 +275,19 @@ class RainradarWeatherEntity(CoordinatorEntity, WeatherEntity):
             return None
         series = cams_coord.data.get("locations", {}).get(self._loc_key, [])
         return series or None
+
+    def _cams_run_time(self) -> str | None:
+        runtime = self._entry.runtime_data
+        cams_coord = getattr(runtime, "cams_coordinator", None) if runtime else None
+        if cams_coord is None or not cams_coord.data:
+            return None
+        return cams_coord.data.get("run_time")
+
+    def _forecast_enabled(self) -> bool:
+        return self._entry.options.get(CONF_ENABLE_FORECAST, True)
+
+    def _uv_enabled(self) -> bool:
+        return self._entry.options.get(CONF_ENABLE_UV, True)
 
     def _current_cams_uv(self) -> float | None:
         series = self._cams_uv_series()
@@ -262,26 +305,41 @@ class RainradarWeatherEntity(CoordinatorEntity, WeatherEntity):
         return best if best_delta <= 3 * 3600 else None
 
     def _merged_hourly(self) -> list[dict] | None:
-        wn_fc = self._wn_forecast() if self._wn_enabled() else None
-        if wn_fc:
-            return wn_fc
         om = self._om_hourly_forecast()
         mosmix = self._mosmix_cache or self._mosmix_forecast()
+        # Both hourly and twice-daily call this; memoize on content so the
+        # merge runs once per data change, not once per forecast query.
+        signature = (
+            len(om) if om else 0,
+            om[0].get("ts") if om else None,
+            om[-1].get("ts") if om else None,
+            len(mosmix) if mosmix else 0,
+            mosmix[0].get("ts") if mosmix else None,
+            mosmix[-1].get("ts") if mosmix else None,
+        )
+        if (
+            self._merged_cache_signature == signature
+            and self._merged_cache is not None
+        ):
+            return self._merged_cache
         if not mosmix:
-            return om
-        if not om:
-            return mosmix
-        by_ts = {fc["ts"]: fc for fc in mosmix}
-        result = []
-        for fc in om:
-            if fc["ts"] in by_ts:
-                result.append(by_ts[fc["ts"]])
-                del by_ts[fc["ts"]]
-            else:
-                result.append(fc)
-        for ts in sorted(by_ts):
-            result.append(by_ts[ts])
-        return result
+            merged = om
+        elif not om:
+            merged = mosmix
+        else:
+            by_ts = {fc["ts"]: fc for fc in mosmix}
+            merged = []
+            for fc in om:
+                if fc["ts"] in by_ts:
+                    merged.append(by_ts[fc["ts"]])
+                    del by_ts[fc["ts"]]
+                else:
+                    merged.append(fc)
+            for ts in sorted(by_ts):
+                merged.append(by_ts[ts])
+        self._merged_cache_signature = signature
+        self._merged_cache = merged
+        return merged
 
     def _om_daily_forecast(self):
         return self._loc_data().get("forecast_daily")
@@ -300,12 +358,15 @@ class RainradarWeatherEntity(CoordinatorEntity, WeatherEntity):
             entry["is_daytime"] = is_daytime
         if "temperature" in fc:
             entry["native_temperature"] = fc["temperature"]
+        if "temp_max" in fc:
+            # A daily/aggregated entry carries both a mean and the day's high;
+            # the high is the correct `native_temperature` for HA's daily
+            # forecast. Prefer it over the mean.
+            entry["native_temperature"] = fc["temp_max"]
         if "temp_min" in fc:
             entry["native_templow"] = fc["temp_min"]
         elif "templow" in fc:
             entry["native_templow"] = fc["templow"]
-        if "temp_max" in fc:
-            entry["native_temperature"] = fc.get("temperature", fc["temp_max"])
         if "precipitation" in fc:
             entry["native_precipitation"] = fc["precipitation"]
         if "precip_probability" in fc:
@@ -335,13 +396,14 @@ class RainradarWeatherEntity(CoordinatorEntity, WeatherEntity):
             except (ValueError, TypeError):
                 pass
         elif "condition" not in entry:
-            # WN3 entries carry no ww code — derive from cloud/precip/temp.
-            entry["condition"] = self._wn_condition(fc)
+            # Forecast entries without a weather code derive one from the
+            # available quantities, so the weather entity still renders.
+            entry["condition"] = self._derive_condition(fc)
         return entry
 
     @staticmethod
-    def _wn_condition(fc: dict) -> str | None:
-        """Derive an HA condition from a WeatherNext forecast entry."""
+    def _derive_condition(fc: dict) -> str | None:
+        """Derive an HA condition from cloud / precipitation / temperature."""
         temp = fc.get("temperature")
         precip = fc.get("precipitation") or 0.0
         cloud = fc.get("cloud_cover")
@@ -370,6 +432,8 @@ class RainradarWeatherEntity(CoordinatorEntity, WeatherEntity):
         return result
 
     async def async_forecast_daily(self) -> list[Forecast] | None:
+        if not self._forecast_enabled():
+            return []
         om_daily = self._om_daily_forecast()
         if om_daily:
             return self._fc_list(om_daily)
@@ -381,7 +445,7 @@ class RainradarWeatherEntity(CoordinatorEntity, WeatherEntity):
             dt = datetime.fromtimestamp(fc["ts"], tz=UTC)
             day_key = dt.strftime("%Y-%m-%d")
             if day_key not in daily:
-                daily[day_key] = {"ts": fc["ts"], "temp_min": 99, "temp_max": -99}
+                daily[day_key] = {"ts": fc["ts"], "temp_min": None, "temp_max": None}
             d = daily[day_key]
             for k in ("temperature", "precipitation", "precip_probability",
                       "wind_speed", "wind_direction", "wind_gust",
@@ -390,21 +454,26 @@ class RainradarWeatherEntity(CoordinatorEntity, WeatherEntity):
                     d[k] = fc[k]
             t = fc.get("temperature")
             if t is not None:
-                if t < d["temp_min"]:
+                if d["temp_min"] is None or t < d["temp_min"]:
                     d["temp_min"] = t
-                if t > d["temp_max"]:
+                if d["temp_max"] is None or t > d["temp_max"]:
                     d["temp_max"] = t
         result = []
         for day_key in sorted(daily):
             d = daily[day_key]
             d["ts"] = datetime.strptime(day_key + "T12:00:00+00:00",
                                          "%Y-%m-%dT%H:%M:%S%z").timestamp()
+            for sentinel in ("temp_min", "temp_max"):
+                if d.get(sentinel) is None:
+                    d.pop(sentinel, None)
             entry = self._fc_to_forecast(d)
             if entry:
                 result.append(entry)
         return result
 
     async def async_forecast_hourly(self) -> list[Forecast] | None:
+        if not self._forecast_enabled():
+            return []
         merged = self._merged_hourly()
         if merged:
             merged = self._attach_cams_uv(merged)
@@ -412,7 +481,13 @@ class RainradarWeatherEntity(CoordinatorEntity, WeatherEntity):
         return []
 
     def _attach_cams_uv(self, entries: list[dict]) -> list[dict]:
-        """Attach the CAMS all-sky UV series to forecast entries by hour."""
+        """Return a copy of the forecast with CAMS all-sky UV attached.
+
+        Copy-on-write: these dicts are also held by the weather coordinator's
+        cached payload and the radar coordinator's MOSMIX result. Mutating them
+        in place leaked UV values into unrelated consumers and made the result
+        depend on call order.
+        """
         series = self._cams_uv_series()
         if not series:
             return entries
@@ -420,16 +495,26 @@ class RainradarWeatherEntity(CoordinatorEntity, WeatherEntity):
         for uv in series:
             dt = datetime.fromtimestamp(uv["ts"], tz=UTC)
             by_hour[int(dt.replace(minute=0, second=0).timestamp())] = uv["uv_index"]
+        result: list[dict] = []
         for entry in entries:
             ts = entry.get("ts")
             if ts is None or "uv_index" in entry:
+                result.append(entry)
                 continue
-            hour_key = int(datetime.fromtimestamp(ts, tz=UTC).replace(minute=0, second=0).timestamp())
+            hour_key = int(
+                datetime.fromtimestamp(ts, tz=UTC).replace(
+                    minute=0, second=0
+                ).timestamp()
+            )
             if hour_key in by_hour:
-                entry["uv_index"] = by_hour[hour_key]
-        return entries
+                result.append({**entry, "uv_index": by_hour[hour_key]})
+            else:
+                result.append(entry)
+        return result
 
     async def async_forecast_twice_daily(self) -> list[Forecast] | None:
+        if not self._forecast_enabled():
+            return []
         merged = self._merged_hourly()
         if merged:
             return self._twice_daily_from_hourly(merged)

@@ -1,7 +1,7 @@
 import { LitElement, html, css, nothing } from "lit";
 import L from "leaflet";
 
-const CARD_VERSION = "0.6.6.3";
+const CARD_VERSION = "0.7.0";
 const OSM_URL = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
 const OSM_ATTR = "&copy; <a href='https://openstreetmap.org'>OSM</a>";
 
@@ -18,12 +18,6 @@ const DATA_RETRY_MS = 3000;
 const RADAR_BOUNDS = [
   [42.0, -2.0],
   [60.0, 22.0],
-];
-
-// WeatherNext 3 global overlay bounds (0.1° grid, world-wide coverage).
-const WN_BOUNDS = [
-  [-89.95, 0.0],
-  [89.95, 360.0],
 ];
 
 // World-wide bounds: the DWD composite itself only covers Germany,
@@ -88,7 +82,6 @@ class RainradarCard extends LitElement {
     _showingNoData: { state: true },
     _timeLabel: { state: true },
     _isPreview: { state: true },
-    _layer: { state: true },
   };
 
   constructor() {
@@ -99,13 +92,13 @@ class RainradarCard extends LitElement {
     this._showingNoData = true;
     this._timeLabel = "";
     this._isPreview = false;
-    this._layer = "dwd";
     this._map = null;
     this._osmLayer = null;
     this._overlay = null;
     this._centerMarker = null;
     this._secondaryMarkers = [];
-    this._stationMarkers = [];
+    this._lastSecondaryKey = null;
+    this._framesEntityId = null;
     this._timer = null;
     this._retryTimer = null;
     this._resizeObserver = null;
@@ -350,43 +343,35 @@ class RainradarCard extends LitElement {
     const frames = attrs.frames || attrs;
     const past = Array.isArray(frames.past) ? frames.past : [];
     const nowcast = Array.isArray(frames.nowcast) ? frames.nowcast : [];
-    const wnFrames = attrs.wn_frames || null;
-    const wn = wnFrames && Array.isArray(wnFrames.nowcast) ? wnFrames.nowcast : [];
     return {
       past,
       nowcast,
-      wn,
       lastUpdate: attrs.last_update || null,
       frameError: attrs.frame_error || null,
     };
   }
 
   _getFramesAttributes() {
+    if (this._framesEntityId) {
+      const cached = this.hass?.states?.[this._framesEntityId];
+      if (cached?.attributes) return cached.attributes;
+      this._framesEntityId = null;
+    }
     if (this.hass?.states?.["sensor.rainradar_radar_frames"]?.attributes) {
-      return this.hass.states["sensor.rainradar_radar_frames"].attributes;
+      this._framesEntityId = "sensor.rainradar_radar_frames";
+      return this.hass.states[this._framesEntityId].attributes;
     }
     for (const id of Object.keys(this.hass?.states || {})) {
       const lid = id.toLowerCase();
       if (lid.includes("rainradar") && lid.includes("radar_frames")) {
         const attrs = this.hass.states[id]?.attributes;
-        if (attrs) return attrs;
+        if (attrs) {
+          this._framesEntityId = id;
+          return attrs;
+        }
       }
     }
     return null;
-  }
-
-  _getStationsData() {
-    if (this.hass?.states?.["sensor.rainradar_stations"]?.attributes) {
-      return this.hass.states["sensor.rainradar_stations"].attributes.stations || [];
-    }
-    for (const id of Object.keys(this.hass?.states || {})) {
-      const lid = id.toLowerCase();
-      if (lid.includes("rainradar") && lid.includes("station")) {
-        const attrs = this.hass.states[id]?.attributes;
-        if (attrs?.stations) return attrs.stations;
-      }
-    }
-    return [];
   }
 
   _framesSignature(frames) {
@@ -396,9 +381,16 @@ class RainradarCard extends LitElement {
   _buildFrames() {
     this._clearTimer();
     this._clearRetryTimer();
+    // Rebuilding the frame list while playback was active used to leave
+    // `_playing` true with no timer running: the button stuck on "pause"
+    // and the position reset silently. Stop playback explicitly.
+    this._playing = false;
     this._frames = [];
     this._currentIndex = 0;
     this._showingNoData = true;
+    // Frame URLs are timestamped, so preloaded URLs from the previous list
+    // are dead weight. Resetting keeps the set bounded.
+    this._preloaded = new Set();
 
     const data = this._getFramesData();
     if (!data) {
@@ -411,18 +403,15 @@ class RainradarCard extends LitElement {
       return;
     }
 
-    // Layer selection: WN3 global (48h@1h) vs DWD composite (2h@5min).
-    const useWn = this._layer === "weathernext" && data.wn.length > 0;
-    const past = useWn ? [] : data.past;
-    const nowcast = useWn ? data.wn : data.nowcast;
+    const past = data.past;
+    const nowcast = data.nowcast;
     _dlog("frames", "sensor has", past.length, "past,", nowcast.length, "nowcast",
-      useWn ? "[WN3 layer]" : "",
-      data.frameError && !useWn ? `error="${data.frameError}"` : "");
+      data.frameError ? `error="${data.frameError}"` : "");
 
     this._frames = [...past, ...nowcast];
 
     if (!this._frames.length) {
-      this._timeLabel = !useWn && data.frameError
+      this._timeLabel = data.frameError
         ? `No frames: ${data.frameError}`
         : "No frames available — waiting for next update";
       this._showingNoData = true;
@@ -435,7 +424,6 @@ class RainradarCard extends LitElement {
 
     this._showingNoData = false;
     this._lastFramesSignature = this._framesSignature(data);
-    this._activeLayer = useWn ? "weathernext" : "dwd";
 
     if (!this._map) {
       _dlog("frames", "frames ready but no map yet");
@@ -443,7 +431,7 @@ class RainradarCard extends LitElement {
       return;
     }
 
-    const bounds = useWn ? WN_BOUNDS : RADAR_BOUNDS;
+    const bounds = RADAR_BOUNDS;
     const nowIdx = this._nowIndex();
 
     if (!this._overlay) {
@@ -554,12 +542,6 @@ class RainradarCard extends LitElement {
     if (Number.isFinite(idx)) this._showFrame(idx);
   }
 
-  _switchLayer() {
-    this._layer = this._layer === "dwd" ? "weathernext" : "dwd";
-    _dlog("overlay", "layer switch", this._layer);
-    this._buildFrames();
-  }
-
   _recenter() {
     if (!this._map) return;
     const center = this._getConfiguredCenter();
@@ -619,32 +601,40 @@ class RainradarCard extends LitElement {
 
   _updateSecondaryMarkers() {
     if (!this._map) return;
-    this._secondaryMarkers.forEach((m) => this._map.removeLayer(m));
-    this._secondaryMarkers = [];
     const list = Array.isArray(this.config?.secondary_markers)
       ? this.config.secondary_markers
       : [];
+    // `hass` changes on every state update (several times per minute), so
+    // rebuilding the markers each time made them flicker. Compare a cheap
+    // signature and only touch the map when something actually moved.
+    const resolved = [];
     for (const entry of list) {
       if (!entry || typeof entry !== "object") continue;
       const entityId = entry.entity;
       if (!entityId || typeof entityId !== "string") continue;
       const pos = this._getEntityLatLon(entityId);
       if (!pos) continue;
-      const color = this._sanitizeColor(entry.color, "#03a9f4");
-      const marker = L.marker([pos.lat, pos.lon], {
-        icon: this._makeMarkerIcon(color),
+      resolved.push({
+        entityId,
+        lat: pos.lat,
+        lon: pos.lon,
+        color: this._sanitizeColor(entry.color, "#03a9f4"),
+      });
+    }
+    const key = resolved
+      .map((m) => `${m.entityId}|${m.lat}|${m.lon}|${m.color}`)
+      .join(";");
+    if (key === this._lastSecondaryKey) return;
+    this._lastSecondaryKey = key;
+
+    this._secondaryMarkers.forEach((m) => this._map.removeLayer(m));
+    this._secondaryMarkers = [];
+    for (const entry of resolved) {
+      const marker = L.marker([entry.lat, entry.lon], {
+        icon: this._makeMarkerIcon(entry.color),
       }).addTo(this._map);
       this._secondaryMarkers.push(marker);
     }
-  }
-
-  _updateStationMarkers() {
-    // Station dots removed: they had no weather data attached and were
-    // confusing users who expected a temperature / icon on each dot.
-    // The per-location sensors still expose the nearest-station readings.
-    if (!this._map) return;
-    this._stationMarkers.forEach((m) => this._map.removeLayer(m));
-    this._stationMarkers = [];
   }
 
   _loadLeafletCSS() {
@@ -775,13 +765,11 @@ class RainradarCard extends LitElement {
         const c = this._map.getCenter();
         this._mapSize = this._map.getSize();
         _dlog("map", `moveend/zoomend center=(${c.lat.toFixed(3)},${c.lng.toFixed(3)}) zoom=${this._map.getZoom()} size=${this._mapSize.x}x${this._mapSize.y}`);
-        this._updateStationMarkers();
       });
       this._map.whenReady(() => {
         _dlog("map", "whenReady");
         this._updateCenterMarker();
         this._updateSecondaryMarkers();
-        this._updateStationMarkers();
         this._buildFrames();
         if (this._map) {
           this._map.attributionControl.addAttribution("DWD");
@@ -812,7 +800,6 @@ class RainradarCard extends LitElement {
       } else {
         this._updateCenterMarker();
         this._updateSecondaryMarkers();
-        this._updateStationMarkers();
       }
     }
   }
@@ -828,7 +815,7 @@ class RainradarCard extends LitElement {
     this._overlay = null;
     this._centerMarker = null;
     this._secondaryMarkers = [];
-    this._stationMarkers = [];
+    this._lastSecondaryKey = null;
     if (this._resizeObserver) {
       try {
         this._resizeObserver.disconnect();
@@ -852,7 +839,6 @@ class RainradarCard extends LitElement {
     }
     const maxIdx = Math.max(0, this._frames.length - 1);
     const sensorAttrs = this._getFramesAttributes() || {};
-    const framesData = this._getFramesData();
 
     return html`
       <div id="map"></div>
@@ -911,24 +897,6 @@ class RainradarCard extends LitElement {
         <div
           style="position:absolute;bottom:16px;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:6px;background:rgba(20,20,20,0.92);padding:6px 14px;border-radius:24px;box-shadow:0 2px 8px rgba(0,0,0,0.5);font-size:13px;pointer-events:auto;border:1px solid rgba(255,255,255,0.08);"
         >
-          ${framesData && framesData.wn.length > 0
-            ? html`
-                <button
-                  style="background:none;border:none;cursor:pointer;padding:4px 6px;border-radius:4px;display:flex;align-items:center;color:#fff;font-size:15px;${this
-                    ._layer === "weathernext"
-                    ? "color:#4dd0e1;"
-                    : ""}"
-                  @click=${() => this._switchLayer()}
-                  title=${this._layer === "weathernext"
-                    ? "WeatherNext 48h @ 1h — click for DWD 5-min"
-                    : "DWD 5-min nowcast — click for WeatherNext 48h"}
-                >
-                  <ha-icon
-                    icon=${this._layer === "weathernext" ? "mdi:earth" : "mdi:radar"}
-                  ></ha-icon>
-                </button>
-              `
-            : nothing}
           <button
             style="background:none;border:none;cursor:pointer;padding:4px 6px;border-radius:4px;display:flex;align-items:center;color:#fff;font-size:16px;"
             @click=${this._togglePlay}

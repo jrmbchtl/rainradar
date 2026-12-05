@@ -5,3 +5,4 @@ __pycache__/
 .DS_Store
 *.swp
 *.pyc
+tests/testing_config/rainradar/

@@ -2,13 +2,13 @@
 
 Rainradar is a [Home Assistant](https://www.home-assistant.io/) integration that brings the **Deutscher Wetterdienst (DWD)** rain radar and station data directly into your dashboard. It combines a Python backend with an embedded LitElement + Leaflet frontend card.
 
-No API keys required — all data comes from free DWD sources. The optional
-WeatherNext 3 and CAMS UV sources need their own accounts; see
-[WeatherNext 3](#weathernext-3-optional-experimental).
+No API keys required for the core feature set — all radar and station data comes
+from free DWD sources. The optional CAMS UV source needs its own free account;
+see [CAMS all-sky UV](#cams-all-sky-uv-optional).
 
 ## Features
 
-- **Server-prefetched radar frames** — the integration downloads the full 1200×900 composite PNG for each timestamp server-side, caches it under `<config>/.storage/rainradar/frames/<entry_id>/`, and serves it through a static path. The card plays back by swapping a single `L.imageOverlay` URL, so no parallel tile requests hit the browser and the radar aligns to the OSM base by construction. PNGs are post-processed (R==G==B pixels → alpha=0) so the OSM basemap shows through outside the radar coverage and on "no rain" areas.
+- **Server-prefetched radar frames** — the integration downloads the full 1200×900 composite PNG for each timestamp server-side, caches it under `<config>/rainradar/frames/<entry_id>/`, and serves it through a static path. The card plays back by swapping a single `L.imageOverlay` URL, so no parallel tile requests hit the browser and the radar aligns to the OSM base by construction. PNGs are post-processed (R==G==B pixels → alpha=0) so the OSM basemap shows through outside the radar coverage and on "no rain" areas.
 - **5-min radar loop** — 2h past + 2h nowcast (RADVOR), 48 frames at 5-min cadence. The ICON-D2 hourly forecast is **not** included — its 1h cadence couldn't replace the 5-min nowcast without losing resolution, and forecast precision degrades past ~2h.
 - **Companion legend card** — `rainradar-legend-card` shows the full 15-band DWD Niederschlagsradar color ramp (trace / light / moderate / heavy / extreme / violent) with mm/h ranges. Add it via the Lovelace card picker.
 - **Station sensors** — temperature, humidity, wind speed/direction, precipitation per configured location, sourced from the nearest DWD station via haversine matching
@@ -51,107 +51,32 @@ The radar composite is Germany-only, but the integration asks the WMS for a bbox
 4. Optionally pick one or more **device trackers** for dynamic per-location data
 5. Adjust the scan interval (default: 600 seconds, range 60–3600)
 
-## WeatherNext 3 (optional, experimental)
+## CAMS all-sky UV (optional)
 
-WeatherNext 3 is Google's global ensemble forecast model. It is off by default
-because it needs a Google account that has been granted data access.
+CAMS (Copernicus Atmosphere Monitoring Service) provides a biologically
+effective UV dose that is more accurate than the Open-Meteo UV index, because it
+accounts for the actual atmosphere rather than clear-sky conditions. It is off
+by default.
 
-### 1. Request access
+1. Create a free [ADS](https://ads.atmosphere.copernicus.eu/) account.
+2. Copy your API token from your ADS profile page (format
+   `user@example.com:secretkey`).
+3. Open the Rainradar **Configure** dialog, expand **Advanced / Experimental**,
+   tick **CAMS all-sky UV index** and paste the token, then submit.
 
-Submit the [WeatherNext Data Request form](https://developers.google.com/weathernext/guides/access-forecast)
-with the **email address of the Google account you will sign in with** (your
-`@gmail.com` or Workspace address). Approval typically takes 5–7 business days.
-Access covers Cloud Storage, BigQuery and Earth Engine at once.
+When CAMS UV is enabled it replaces the Open-Meteo `uv_index` sensor (both would
+otherwise use the same unique ID).
 
-### 2. Create a Google OAuth client
+## Troubleshooting
 
-Rainradar does not ship an OAuth client — you create your own, so no third party
-holds a credential on your behalf.
+**The integration shows no radar frames.** DWD occasionally has WMS outages.
+Frames are fetched in the background and retried on the next scan interval; the
+`Radar Health` diagnostic sensor reports `off` while fetches fail.
 
-1. Open the [Google Cloud console](https://console.cloud.google.com/) and create
-   or select a project.
-2. Make sure the project is selected in the console toolbar.
-3. Open the [Auth Branding page](https://console.cloud.google.com/auth/branding).
-   If it is unconfigured, click **Get started**:
-   - **App Information** → app name (e.g. `Home Assistant`), support email = yours
-   - **Audience** → **External**
-   - **Contact Information** → your email
-   - Accept the Google API Services User Data Policy and click **Continue** and **Create**
-4. Still under **Branding**, set:
-   - **Application home page**, **privacy policy link** and **terms of service link**
-     → `https://home-assistant.io`
-   - **Authorized domains** → add `home-assistant.io`
-5. Under **Audience**, either:
-   - **Publish app** (recommended — no expiry, usable by anyone), or
-   - leave it in **Testing** and add your own Google account under **Test users**
-     (testing-mode credentials expire every 7 days)
-6. Under **Clients** → **Create client**:
-   - **Application type**: **Web application**
-   - Name it, e.g. `Home Assistant Client`
-   - **Authorized redirect URIs** → add
-     `https://YOUR-HA-URL/auth/external/callback`
-     (e.g. `https://home.example.com/auth/external/callback`) and click **Create**
-
-   > Use the URL you actually open Home Assistant with, including the port if
-   > non-standard, and without a trailing slash. The redirect URI must match
-   > **exactly** or Google answers `Error 400: redirect_uri_mismatch`.
-   >
-   > Rainradar sends **your instance's own** callback — the base of that URL is
-   > taken from Home Assistant's `external_url`, falling back to `internal_url`.
-   > It deliberately does *not* use `https://my.home-assistant.io/redirect/oauth`
-   > (which is what most Google integrations use), because that requires your
-   > instance to be linked to Nabu Casa to resolve the redirect home.
-   >
-   > **If `external_url` is not set**, set it in `configuration.yaml`
-   > (`external_url: https://home.example.com`) and restart, otherwise the
-   > redirect falls back to `internal_url` — fine on your LAN, but Google will
-   > send the browser there, so it must be reachable from wherever you sign in.
-   >
-   > You can register more than one redirect URI. Adding
-   > `https://my.home-assistant.io/redirect/oauth` as well is harmless and lets
-   > you try the Nabu Casa route if you prefer.
-
-7. Copy the **Client ID** and **Client secret** — the secret cannot be retrieved
-   again after you close the dialog.
-
-> Google may take up to a few minutes (occasionally up to five hours) before a new
-> client becomes usable. The consent screen will warn that the app is unverified;
-> click **Advanced** → **Go to Home Assistant (unsafe)** to continue. Only do this
-> for a client you created yourself.
-
-### 3. Add the credentials to Home Assistant
-
-**Settings → Devices & Services → Application Credentials → Add**
-- Domain: **Rainradar**
-- Client ID / Client secret: the values from step 2
-
-### 4. Sign in
-
-Open the Rainradar integration's **Configure** dialog, expand
-**Advanced / Experimental**, tick **Enable WeatherNext 3** and **Sign in with
-Google**, then submit. Home Assistant opens Google's consent screen in a new
-window ("Open website"). Approve the read-only Cloud Storage permission; the
-window closes itself and the dialog returns.
-
-The "WeatherNext account" field then shows the signed-in address. To switch
-accounts or re-authorize, repeat step 4 from the options dialog.
-
-No extra Python packages are needed. WeatherNext 3 data is Zarr v3, which
-Rainradar reads directly over HTTPS, so it works on Home Assistant OS as well as
-Home Assistant Container/Supervised.
-
-### Troubleshooting
-
-**Google answers `403 access_denied` / the consent screen says the app is not
-verified.** Your OAuth client's consent screen is still in *Testing* status, or
-is unpublished. Open **Google Cloud Console → APIs & Services → OAuth consent
-screen** and either click **Publish app**, or add your own Google account under
-**Test users**. In Testing status, Google also expires refresh tokens after 7
-days — you then have to sign in again, which is expected, not a bug.
-
-**`403 PermissionDenied` on every forecast request.** Your Google *account* is
-not on the WeatherNext access list yet. Access is granted per account, not per
-project.
+**CAMS UV stays `unknown`.** New ADS runs are published twice a day (00 and 12
+UTC, guaranteed by 10:00 / 22:00 UTC). A fresh token can also take a few minutes
+to activate. The `CAMS credentials status` field in the options dialog shows
+whether a token is stored.
 
 ## Dashboard card
 
@@ -206,7 +131,7 @@ Each configured location creates the following sensors. The `frames` and `statio
 
 ## Weather entity
 
-A `weather.rainradar_<location_name>` entity is exposed per location. Forecast is **not** populated — ICON-D2 forecast parsing is not implemented in this integration. The current condition is derived from the latest precipitation observation.
+A `weather.rainradar_<location_name>` entity is exposed per location. Hourly forecast entries merge MOSMIX-S over Open-Meteo, and daily/twice-daily forecasts come from Open-Meteo; entries without a DWD weather code get a condition derived from precipitation, cloud cover and temperature. When CAMS UV is enabled its all-sky UV index feeds the forecast's UV values. The current condition is derived from the latest observation.
 
 ## Development
 

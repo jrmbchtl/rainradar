@@ -86,7 +86,6 @@ def mock_config_entry() -> MockConfigEntry:
             "device_tracker": None,
             "scan_interval": 600,
             "enable_forecast": True,
-            "enable_icon_eu": False,
             "enable_uv": True,
             "enable_warnings": True,
             "enable_air_quality": False,

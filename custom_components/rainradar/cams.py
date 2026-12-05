@@ -179,7 +179,7 @@ async def fetch_cams_uv(
 
     try:
         data = await asyncio.wait_for(asyncio.to_thread(_run), timeout=_TIMEOUT_S)
-    except (TimeoutError, Exception) as exc:
+    except Exception as exc:
         _LOGGER.warning("CAMS UV fetch failed: %s", exc)
         return None
 

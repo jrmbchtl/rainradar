@@ -84,12 +84,15 @@ class _MosmixRun:
     candidate filtering keeps working without the full 1.2 GB parse.
     """
 
-    __slots__ = ("cached_at", "forecasts", "station_ids")
+    __slots__ = ("cached_at", "forecasts", "missing", "station_ids")
 
     def __init__(self, cached_at: float) -> None:
         self.cached_at = cached_at
         # Only wanted stations: {station_id: [timestep_dict, ...]}
         self.forecasts: dict[str, list[dict[str, float]]] = {}
+        # Wanted stations confirmed absent from this run. A station cannot
+        # appear in the same run later, so re-downloading for it is wasted.
+        self.missing: set[str] = set()
         # Every station ID in the KML (strings only).
         self.station_ids: set[str] = set()
 
@@ -275,16 +278,15 @@ async def fetch_mosmix_forecasts(
         if run_key is not None:
             run = _kml_cache[run_key][1]
             missing = station_ids - set(run.forecasts)
-            if not missing:
+            if not missing or missing <= run.missing:
+                # Fully covered, or every uncovered station is already known
+                # to be absent from this run — never re-download for it.
                 run_dt = datetime.strptime(run_key, "%Y%m%d%H").replace(tzinfo=UTC)
                 return {
                     sid: _finalize_forecast(run.forecasts[sid], run_dt)
                     for sid in station_ids
                     if sid in run.forecasts
                 }
-            # Fresh run cached but doesn't cover all wanted stations: only
-            # refetch when the missing ones could exist in a newer file.
-            station_ids = set(station_ids)
 
         last_error: str | None = None
         for url in _candidate_urls(now):
@@ -334,11 +336,17 @@ async def fetch_mosmix_forecasts(
 
         run = _kml_cache[run_key][1]
         run_dt = datetime.strptime(run_key, "%Y%m%d%H").replace(tzinfo=UTC)
-        return {
+        found = {
             sid: _finalize_forecast(run.forecasts[sid], run_dt)
             for sid in station_ids
             if sid in run.forecasts
         }
+        # Remember which wanted stations this run does not contain so the
+        # next call inside the same run returns immediately.
+        run.missing |= station_ids - set(found)
+        for sid in station_ids - set(found):
+            _LOGGER.debug("Station %s not found in MOSMIX-S run %s", sid, run_key)
+        return found
 
     except TimeoutError:
         _LOGGER.warning("MOSMIX-S fetch timeout for %s", station_ids)

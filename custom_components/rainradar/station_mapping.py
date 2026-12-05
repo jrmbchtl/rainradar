@@ -23,8 +23,6 @@ STATION_LIST_URLS = (
     "dew_point/recent/TD_Stundenwerte_Beschreibung_Stationen.txt",
     f"{DWD_OPENDATA}/climate_environment/CDC/observations_germany/climate/hourly/"
     "cloudiness/recent/N_Stundenwerte_Beschreibung_Stationen.txt",
-    f"{DWD_OPENDATA}/climate_environment/CDC/observations_germany/climate/daily/"
-    "weather_phenomena/recent/WW_Stundenwerte_Beschreibung_Stationen.txt",
     f"{DWD_OPENDATA}/climate_environment/CDC/observations_germany/climate/hourly/"
     "visibility/recent/VV_Stundenwerte_Beschreibung_Stationen.txt",
 )
@@ -36,7 +34,6 @@ STATION_PRODUCT_MAP = {
     "KL_Tageswerte_Beschreibung_Stationen.txt": {"pressure", "sunshine_duration", "cloud_cover"},
     "TD_Stundenwerte_Beschreibung_Stationen.txt": {"dew_point"},
     "N_Stundenwerte_Beschreibung_Stationen.txt": {"cloud_cover"},
-    "WW_Stundenwerte_Beschreibung_Stationen.txt": {"weather_code"},
     "VV_Stundenwerte_Beschreibung_Stationen.txt": {"visibility"},
 }
 
@@ -77,6 +74,13 @@ def _haversine(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
 
 
 def _is_active(bis_datum: str) -> bool:
+    """Return True for stations whose DWD record is still current.
+
+    ``99991231`` marks an open-ended record. Everything else is the last day
+    the station reported; keep a generous 180-day grace window so a station
+    that was decommissioned mid-quarter is not dropped the moment the list
+    lags behind, while truly historical sites stay out of the candidate set.
+    """
     try:
         end = int(bis_datum)
         if end >= 99990000:
@@ -88,7 +92,7 @@ def _is_active(bis_datum: str) -> bool:
             tzinfo=UTC,
         )
         cutoff = datetime.now(UTC)
-        return (cutoff - end_dt).days < 60
+        return (cutoff - end_dt).days < 180
     except (ValueError, OverflowError):
         return False
 

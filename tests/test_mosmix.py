@@ -130,6 +130,20 @@ async def test_batched_call_uses_cache_without_http():
     assert session.get.call_count == calls_after_first
 
 
+async def test_missing_station_is_negatively_cached():
+    """B5: a station absent from a run is never looked up again in that run."""
+    session = _session_with_kmz(SAMPLE_KMZ)
+    first = await mosmix.fetch_mosmix_forecasts(session, {"01001", "99999"})
+    assert set(first) == {"01001"}
+    assert session.get.call_count == 1
+
+    second = await mosmix.fetch_mosmix_forecasts(session, {"99999"})
+    assert second == {}
+    assert session.get.call_count == 1, (
+        "re-downloaded the 630 MB KML for a station already known to be absent"
+    )
+
+
 async def test_latest_fallback_on_missing_run():
     """Exact run 404s → falls back to MOSMIX_S_LATEST_240.kmz."""
     ok_resp = MagicMock()

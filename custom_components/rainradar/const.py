@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from functools import lru_cache
 import math
 from pathlib import Path
 from typing import NamedTuple
@@ -27,27 +28,48 @@ CONF_TRACKED_LOCATION_NAME = "tracked_location_name"
 CONF_CENTER_ENTITY = "center_entity"
 CONF_ENABLE_FORECAST = "enable_forecast"
 
-CONF_ENABLE_ICON_EU = "enable_icon_eu"
 CONF_ENABLE_UV = "enable_uv"
 CONF_ENABLE_WARNINGS = "enable_warnings"
 CONF_ENABLE_AIR_QUALITY = "enable_air_quality"
 
-CONF_ENABLE_WEATHERNEXT = "enable_weathernext"
-CONF_WN_GCP_PROJECT_ID = "wn_gcp_project_id"
-CONF_ENABLE_WN_OVERLAY = "enable_wn_overlay"
-CONF_ENABLE_PKG_SOLAR = "enable_pkg_solar"
-CONF_ENABLE_PKG_WIND = "enable_pkg_wind"
-CONF_ENABLE_PKG_PROBABILITY = "enable_pkg_probability"
 CONF_ENABLE_CAMS_UV = "enable_cams_uv"
 CONF_CAMS_API_TOKEN = "cams_api_token"
 
-# Options-flow section that groups experimental data sources.
+# Config-entry *data* key (not an option, not a secret): the flow id under
+# which the flow stored credentials. ``async_setup_entry`` uses it to move the
+# secret from the flow-keyed bucket to the entry-keyed bucket. HA 2026.x no
+# longer exposes ``ConfigEntry.flow_id``, so the link has to be explicit.
+CONF_CREDENTIALS_KEY = "credentials_key"
+
+# Options-flow section that groups optional/experimental data sources.
 ADVANCED_SECTION = "advanced"
 
+# Option keys that belonged to the removed WeatherNext 3 support. Migration
+# strips them; the sensor cleanup below uses them to remove orphaned entities.
+WEATHERNEXT_OPTION_KEYS = (
+    "enable_weathernext",
+    "enable_wn_overlay",
+    "enable_pkg_solar",
+    "enable_pkg_wind",
+    "enable_pkg_probability",
+    "wn_gcp_project_id",
+)
+WEATHERNEXT_CREDENTIAL_KEYS = (
+    "wn_google_token",
+    "wn_account_email",
+    "wn_service_account_info",
+)
+
 DEFAULT_SCAN_INTERVAL = 600
-FORECAST_SCAN_INTERVAL = 3600
-ICON_SCAN_INTERVAL = 10800
-UV_SCAN_INTERVAL = 3600
+# Per-source refresh cadences. The radar coordinator's main loop is clamped to
+# the radar composite cadence (5 min); the expensive/optional sources below are
+# only refreshed when their own interval elapsed.
+FORECAST_SCAN_INTERVAL = 3600  # MOSMIX-S (DWD publishes hourly)
+UV_SCAN_INTERVAL = 3600  # UV index (Open-Meteo)
+WARNINGS_SCAN_INTERVAL = 1800  # DWD WarnWetter JSON
+AIR_QUALITY_SCAN_INTERVAL = 1800  # Open-Meteo air quality
+HOURLY_OBS_SCAN_INTERVAL = 1800  # CDC hourly observation zips
+DAILY_OBS_SCAN_INTERVAL = 10800  # CDC daily observation zips
 
 PAST_FRAMES = 24
 NOWCAST_FRAMES = 24
@@ -60,7 +82,6 @@ DWD_CDC_HOURLY = f"{DWD_CDC_CLIMATE}/hourly"
 DWD_CDC_10MIN = f"{DWD_CDC_CLIMATE}/10_minutes"
 DWD_CDC_DAILY = f"{DWD_CDC_CLIMATE}/daily"
 DWD_MOSMIX_BASE = f"{DWD_OPENDATA}/weather/local_forecasts/mos/MOSMIX_S/all_stations/kml"
-DWD_ICON_EU_BASE = f"{DWD_OPENDATA}/weather/nwp/icon-eu/grib"
 OPEN_METEO_BASE = "https://api.open-meteo.com/v1/forecast"
 OPEN_METEO_AIR_QUALITY_BASE = "https://air-quality-api.open-meteo.com/v1/air-quality"
 
@@ -69,17 +90,7 @@ DWD_WMS_RADAR_STYLE = "niederschlagsradar"
 DWD_WMS_FORMAT = "image/png"
 DWD_WMS_VERSION = "1.1.1"
 
-INTEGRATION_VERSION = "0.6.6.3"
-
-WEATHERNEXT_STATS_BUCKET = "weathernext3_statistics_spatial"
-WEATHERNEXT_STATS_PREFIX = "weathernext_3_0_0_statistics/zarr"
-WEATHERNEXT_OAUTH_SCOPE = "https://www.googleapis.com/auth/devstorage.read_only"
-WEATHERNEXT_AUTHORIZE_URL = "https://accounts.google.com/o/oauth2/v2/auth"
-WEATHERNEXT_TOKEN_URL = "https://oauth2.googleapis.com/token"
-# Interim inits disseminate at init+7h10m; synoptic at init+7h45m.
-WEATHERNEXT_INTERIM_LAG_MIN = 430
-WEATHERNEXT_DISCOVERY_BACKOFF_HOURS = 8
-WEATHERNEXT_UPDATE_INTERVAL = 3600
+INTEGRATION_VERSION = "0.7.0"
 
 CAMS_ADS_URL = "https://ads.atmosphere.copernicus.eu/api"
 CAMS_DATASET = "cams-global-atmospheric-composition-forecasts"
@@ -332,6 +343,12 @@ SENSOR_TYPES = {
         "device_class": None,
         "state_class": "measurement",
     },
+    "air_quality": {
+        "unit": None,
+        "icon": "mdi:air-filter",
+        "device_class": None,
+        "state_class": "measurement",
+    },
     "soil_temp_2cm": {
         "unit": "°C",
         "icon": "mdi:thermometer",
@@ -353,66 +370,6 @@ SENSOR_TYPES = {
     "uv_index_max_today": {
         "unit": None,
         "icon": "mdi:weather-sunny",
-        "device_class": None,
-        "state_class": "measurement",
-    },
-    "solar_ghi": {
-        "unit": "W/m²",
-        "icon": "mdi:solar-power",
-        "device_class": "irradiance",
-        "state_class": "measurement",
-    },
-    "solar_direct": {
-        "unit": "W/m²",
-        "icon": "mdi:white-balance-sunny",
-        "device_class": "irradiance",
-        "state_class": "measurement",
-    },
-    "cloud_cover_low": {
-        "unit": "%",
-        "icon": "mdi:weather-fog",
-        "device_class": None,
-        "state_class": "measurement",
-    },
-    "cloud_cover_mid": {
-        "unit": "%",
-        "icon": "mdi:weather-cloudy",
-        "device_class": None,
-        "state_class": "measurement",
-    },
-    "cloud_cover_high": {
-        "unit": "%",
-        "icon": "mdi:weather-partly-cloudy",
-        "device_class": None,
-        "state_class": "measurement",
-    },
-    "wind_speed_100m": {
-        "unit": "km/h",
-        "icon": "mdi:wind-turbine",
-        "device_class": "wind_speed",
-        "state_class": "measurement",
-    },
-    "wind_direction_100m": {
-        "unit": "°",
-        "icon": "mdi:compass",
-        "device_class": "wind_direction",
-        "state_class": "measurement_angle",
-    },
-    "rain_risk_24h": {
-        "unit": "%",
-        "icon": "mdi:weather-pouring",
-        "device_class": None,
-        "state_class": "measurement",
-    },
-    "frost_risk_24h": {
-        "unit": "%",
-        "icon": "mdi:snowflake-alert",
-        "device_class": None,
-        "state_class": "measurement",
-    },
-    "heat_risk_24h": {
-        "unit": "%",
-        "icon": "mdi:sun-thermometer",
         "device_class": None,
         "state_class": "measurement",
     },
@@ -450,7 +407,11 @@ CDC_DAILY_PRODUCTS = {
         "pressure", "temp_max", "temp_min", "sunshine_duration",
         "cloud_cover", "humidity",
     ]),
-    "WW": ("weather_phenomena/recent", ["WW"], ["weather_code"]),
+    # NOTE: there is no per-station daily "WW" product. The only file in
+    # daily/weather_phenomena/recent is a single-station "wetter_tageswerte_*"
+    # with boolean phenomenon columns (NEBEL/GEWITTER/...), not a WW code.
+    # Fetching tageswerte_WW_<id>_akt.zip 404s on every cycle, so weather
+    # codes come from MOSMIX-S / Open-Meteo instead.
     "EB": ("soil_temperature/recent", ["V_TE002M", "V_TE005M", "V_TE010M"], [
         "soil_temp_2cm", "soil_temp_5cm", "soil_temp_10cm",
     ]),
@@ -471,7 +432,9 @@ for _range, _cond in [
     for _code in range(_range[0], _range[1] + 1):
         DWD_WW_TO_HA[_code] = _cond
 
-DWD_WW_TO_HA["exceptional"] = "exceptional"
+# NOTE: no string keys here — this map is int-keyed and only ever read through
+# int(code). "exceptional" is produced by condition_from_dwd_ww() for unknown
+# codes and must not be inserted into the lookup table.
 
 # DWD WW code to human-readable English text
 # Based on WMO code table 4677 (present weather)
@@ -600,8 +563,14 @@ PRECIP_COLORS = [
 ]
 
 
+@lru_cache(maxsize=4096)
 def pixel_intensity(r: int, g: int, b: int) -> float:
-    """Estimate precipitation intensity (mm/h) from a radar pixel RGB value."""
+    """Estimate precipitation intensity (mm/h) from a radar pixel RGB value.
+
+    ``lru_cache`` keeps this exact (nearest-colour) search cheap: the DWD ramp
+    has ~16 distinct colours, so after warm-up every pixel is a dict hit
+    instead of a 16-entry linear scan per frame and location.
+    """
     best = 0.1
     min_dist = float("inf")
     for (cr, cg, cb), val in PRECIP_COLORS:
@@ -614,15 +583,10 @@ def pixel_intensity(r: int, g: int, b: int) -> float:
 
 def latlon_to_radar_pixel(lat: float, lon: float) -> tuple[int, int]:
     """Convert (lat, lon) to (col, row) in the 1200x900 radar composite image."""
-    x = lon * 20037508.342789244 / 180.0
+    x = lon * _MERCATOR_X_SCALE
     y = math.log(math.tan(math.pi / 4 + lat * math.pi / 360.0)) * 6378137.0
-    lo_min, la_min, lo_max, la_max = RADAR_BBOX_LONLAT
-    x_min = lo_min * 20037508.342789244 / 180.0
-    x_max = lo_max * 20037508.342789244 / 180.0
-    y_min = math.log(math.tan(math.pi / 4 + la_min * math.pi / 360.0)) * 6378137.0
-    y_max = math.log(math.tan(math.pi / 4 + la_max * math.pi / 360.0)) * 6378137.0
-    col = int((x - x_min) / (x_max - x_min) * RADAR_IMG_WIDTH)
-    row = int((y_max - y) / (y_max - y_min) * RADAR_IMG_HEIGHT)
+    col = int((x - _RADAR_X_MIN) / _RADAR_X_SPAN * RADAR_IMG_WIDTH)
+    row = int((_RADAR_Y_MAX - y) / _RADAR_Y_SPAN * RADAR_IMG_HEIGHT)
     return max(0, min(col, RADAR_IMG_WIDTH - 1)), max(0, min(row, RADAR_IMG_HEIGHT - 1))
 
 
@@ -823,6 +787,23 @@ def mercator_bbox(lon_min: float, lat_min: float, lon_max: float, lat_max: float
 
 RADAR_BBOX_LONLAT = (-2.0, 42.0, 22.0, 60.0)
 RADAR_BBOX_MERCATOR = mercator_bbox(*RADAR_BBOX_LONLAT)
+
+# Pre-projected radar bbox corners. latlon_to_radar_pixel() is called for every
+# location on every update, so recomputing the four log/tan constants each time
+# was pure waste.
+_MERCATOR_X_SCALE = 20037508.342789244 / 180.0
+_RADAR_X_MIN = RADAR_BBOX_LONLAT[0] * _MERCATOR_X_SCALE
+_RADAR_X_MAX = RADAR_BBOX_LONLAT[2] * _MERCATOR_X_SCALE
+_RADAR_Y_MIN = (
+    math.log(math.tan(math.pi / 4 + RADAR_BBOX_LONLAT[1] * math.pi / 360.0))
+    * 6378137.0
+)
+_RADAR_Y_MAX = (
+    math.log(math.tan(math.pi / 4 + RADAR_BBOX_LONLAT[3] * math.pi / 360.0))
+    * 6378137.0
+)
+_RADAR_X_SPAN = _RADAR_X_MAX - _RADAR_X_MIN
+_RADAR_Y_SPAN = _RADAR_Y_MAX - _RADAR_Y_MIN
 
 GERMANY_BBOX_LONLAT = (5.0, 46.5, 16.0, 56.0)
 RADAR_IMG_WIDTH = 1200

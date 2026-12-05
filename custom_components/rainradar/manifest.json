@@ -2,11 +2,10 @@
   "domain": "rainradar",
   "name": "Rainradar",
   "codeowners": [
-    "@rainradar"
+    "@jorim"
   ],
   "config_flow": true,
   "dependencies": [
-    "application_credentials",
     "http"
   ],
   "documentation": "https://github.com/jorim/rainradar",
@@ -17,11 +16,7 @@
     "custom_components.rainradar"
   ],
   "requirements": [
-    "eccodes>=1.5.0",
-    "cfgrib>=0.9.11",
-    "xarray>=2023.1",
-    "google-auth>=2.0.0",
     "cdsapi>=0.7.0"
   ],
-  "version": "0.6.6.3"
+  "version": "0.7.0"
 }

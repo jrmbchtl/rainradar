@@ -76,10 +76,6 @@ def _patch_network():
             "custom_components.rainradar.radar_coordinator.RadarDataCoordinator._prefetch_frames",
             new=_fetch_frames,
         ),
-        "iconeu": patch(
-            "custom_components.rainradar.radar_coordinator.fetch_icon_eu_precip",
-            new=_noop_data,
-        ),
         "warnings": patch(
             "custom_components.rainradar.radar_coordinator.fetch_dwd_warnings",
             new=_noop_data,
@@ -171,17 +167,22 @@ async def test_v1_entry_migrates_to_v3(
             p.stop()
 
     assert v1_config_entry.state is ConfigEntryState.LOADED
-    assert v1_config_entry.version == 4
+    assert v1_config_entry.version == 6
     # locations -> zones, legacy tracker mirrored
     assert v1_config_entry.options["zones"] == ["zone.home"]
     assert v1_config_entry.options["device_trackers"] == ["device_tracker.old_phone"]
     assert v1_config_entry.options["enable_warnings"] is True
 
 
-async def test_v3_entry_migration_drops_service_account_and_disables_wn3(
+async def test_migration_strips_weathernext_options_and_credentials(
     hass: HomeAssistant,
 ) -> None:
-    """v3 -> v4: the service-account path is gone, so WN3 must be re-connected."""
+    """v4 -> v6: WeatherNext 3 was removed, so its leftovers must disappear.
+
+    An entry that had WeatherNext enabled should come back at v6 with no
+    WeatherNext option keys and no Google credential, but must keep the CAMS
+    token, which belongs to a feature that is still supported.
+    """
     from custom_components.rainradar.credentials import (
         async_get_credentials,
         async_save_credentials,
@@ -190,13 +191,29 @@ async def test_v3_entry_migration_drops_service_account_and_disables_wn3(
     entry = MockConfigEntry(
         domain=DOMAIN,
         title="Rainradar",
-        version=3,
+        version=4,
         data={},
-        options={"zones": ["zone.home"], "enable_weathernext": True},
+        options={
+            "zones": ["zone.home"],
+            "enable_weathernext": True,
+            "enable_wn_overlay": True,
+            "enable_pkg_solar": True,
+            "enable_pkg_wind": True,
+            "enable_pkg_probability": True,
+            "wn_gcp_project_id": "my-project",
+            "enable_cams_uv": True,
+        },
     )
     entry.add_to_hass(hass)
     await async_save_credentials(
-        hass, entry.entry_id, {"wn_service_account_info": {"client_email": "x@y.z"}}
+        hass,
+        entry.entry_id,
+        {
+            "wn_google_token": {"refresh_token": "rt"},
+            "wn_account_email": "user@example.com",
+            "wn_service_account_info": {"client_email": "x@y.z"},
+            "cams_api_token": "user@example.com:secret",
+        },
     )
 
     patches = _patch_network()
@@ -209,15 +226,27 @@ async def test_v3_entry_migration_drops_service_account_and_disables_wn3(
         for p in patches.values():
             p.stop()
 
-    assert entry.version == 4
-    assert entry.options["enable_weathernext"] is False
-    assert await async_get_credentials(hass, entry.entry_id) == {}
+    assert entry.version == 6
+    for key in (
+        "enable_weathernext",
+        "enable_wn_overlay",
+        "enable_pkg_solar",
+        "enable_pkg_wind",
+        "enable_pkg_probability",
+        "wn_gcp_project_id",
+    ):
+        assert key not in entry.options, f"{key} should have been removed"
+
+    creds = await async_get_credentials(hass, entry.entry_id)
+    assert not any(key.startswith("wn_") for key in creds)
+    # The CAMS token belongs to a surviving feature and must be preserved.
+    assert creds["cams_api_token"] == "user@example.com:secret"
 
 
 async def test_migrate_rejects_future_version(hass: HomeAssistant) -> None:
     from custom_components.rainradar import async_migrate_entry
 
-    entry = MockConfigEntry(domain=DOMAIN, title="Rainradar", version=5, data={}, options={})
+    entry = MockConfigEntry(domain=DOMAIN, title="Rainradar", version=7, data={}, options={})
     assert await async_migrate_entry(hass, entry) is False
 
 
@@ -271,8 +300,8 @@ async def test_setup_survives_first_refresh_failure(
     assert any("Initial weather refresh failed" in r.message for r in caplog.records)
 
 
-async def test_v2_entry_migrates_to_v4(hass: HomeAssistant) -> None:
-    """v2 entries gain the v3 experimental keys and end up at v4."""
+async def test_v2_entry_migrates_to_current_version(hass: HomeAssistant) -> None:
+    """v2 entries gain the current option defaults and end up at v6."""
     entry = MockConfigEntry(
         domain=DOMAIN,
         title="Rainradar",
@@ -292,11 +321,7 @@ async def test_v2_entry_migrates_to_v4(hass: HomeAssistant) -> None:
             p.stop()
 
     assert entry.state is ConfigEntryState.LOADED
-    assert entry.version == 4
-    assert entry.options["enable_weathernext"] is False
-    assert entry.options["enable_wn_overlay"] is True
-    assert entry.options["enable_pkg_solar"] is False
-    assert entry.options["enable_pkg_wind"] is False
-    assert entry.options["enable_pkg_probability"] is False
+    assert entry.version == 6
     assert entry.options["enable_cams_uv"] is False
-    assert entry.options["wn_gcp_project_id"] == ""
+    assert not any(key.startswith(("enable_wn_", "enable_pkg_")) for key in entry.options)
+    assert "enable_weathernext" not in entry.options

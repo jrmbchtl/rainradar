@@ -4,6 +4,8 @@ import asyncio
 from dataclasses import dataclass, field
 import logging
 import os
+import shutil
+from typing import TYPE_CHECKING
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
@@ -12,35 +14,45 @@ from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.typing import ConfigType
 
 from .const import (
+    CONF_CREDENTIALS_KEY,
     CONF_DEVICE_TRACKER,
     CONF_DEVICE_TRACKERS,
     CONF_ENABLE_AIR_QUALITY,
     CONF_ENABLE_CAMS_UV,
     CONF_ENABLE_FORECAST,
-    CONF_ENABLE_ICON_EU,
-    CONF_ENABLE_PKG_PROBABILITY,
-    CONF_ENABLE_PKG_SOLAR,
-    CONF_ENABLE_PKG_WIND,
     CONF_ENABLE_UV,
     CONF_ENABLE_WARNINGS,
-    CONF_ENABLE_WEATHERNEXT,
-    CONF_ENABLE_WN_OVERLAY,
     CONF_LOCATIONS,
-    CONF_WN_GCP_PROJECT_ID,
     CONF_ZONES,
     DOMAIN,
     INTEGRATION_VERSION,
+    WEATHERNEXT_CREDENTIAL_KEYS,
+    WEATHERNEXT_OPTION_KEYS,
+    LocationSpec,
     frames_cache_dir,
     frames_url_prefix,
     resolve_location_specs,
 )
+from .credentials import async_remove_credential_keys
 from .station_mapping import DWDStation
+
+if TYPE_CHECKING:
+    from .cams_coordinator import CamsCoordinator
+    from .radar_coordinator import RadarDataCoordinator
+    from .weather_coordinator import WeatherDataCoordinator
 
 _LOGGER = logging.getLogger(__name__)
 PLATFORMS = [Platform.SENSOR, Platform.WEATHER]
 
 _CARD_REGISTERED_KEY = f"{DOMAIN}_card_registered"
 _FRAMES_PATH_REGISTERED_KEY = f"{DOMAIN}_frames_paths"
+
+# Option keys that no longer drive anything and are removed on migration.
+OBSOLETE_OPTION_KEYS = (
+    # ICON-EU precipitation was removed in 0.7.0: the upstream DWD NWP tree
+    # moved and the experimental GRIB parser never produced a value.
+    "enable_icon_eu",
+)
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
@@ -49,11 +61,11 @@ CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 class RainradarEntryData:
     """Runtime data for a rainradar config entry."""
 
-    weather_coordinator: object
-    radar_coordinator: object
+    weather_coordinator: WeatherDataCoordinator
+    radar_coordinator: RadarDataCoordinator
     stations: list[DWDStation] = field(default_factory=list)
-    weathernext_coordinator: object | None = None
-    cams_coordinator: object | None = None
+    locations: list[LocationSpec] = field(default_factory=list)
+    cams_coordinator: CamsCoordinator | None = None
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
@@ -62,35 +74,48 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    from .credentials import async_copy_flow_credentials, async_get_credentials
+    from .credentials import (
+        async_adopt_flow_credentials,
+        async_adopt_orphan_credentials,
+        async_get_credentials,
+    )
     from .radar_coordinator import RadarDataCoordinator
     from .weather_coordinator import WeatherDataCoordinator
 
-    # Credentials saved during the user flow are keyed by flow id — re-key
-    # them to the entry id on first setup.
-    await async_copy_flow_credentials(hass, entry.entry_id, entry.entry_id)
+    # Credentials saved during the user flow are keyed by flow id. The flow
+    # records that id in entry.data (HA 2026.x has no ConfigEntry.flow_id), so
+    # move the secret onto the entry id here. Entries created by the previous
+    # release carry no handle — recover the single leftover bucket if there is
+    # exactly one, otherwise the token would stay unreachable forever.
+    flow_key = entry.data.get(CONF_CREDENTIALS_KEY)
+    if flow_key:
+        await async_adopt_flow_credentials(hass, flow_key, entry.entry_id)
+        hass.config_entries.async_update_entry(
+            entry,
+            data={k: v for k, v in entry.data.items() if k != CONF_CREDENTIALS_KEY},
+        )
+    else:
+        known_entry_ids = {
+            e.entry_id for e in hass.config_entries.async_entries(DOMAIN)
+        }
+        await async_adopt_orphan_credentials(hass, entry.entry_id, known_entry_ids)
+
+    # A legacy flow bucket can carry credentials for features removed since
+    # (e.g. the WeatherNext service account). Migration only saw the entry-id
+    # bucket, so strip the dead keys again now that the secret has moved.
+    await async_remove_credential_keys(
+        hass, entry.entry_id, WEATHERNEXT_CREDENTIAL_KEYS
+    )
     creds = await async_get_credentials(hass, entry.entry_id)
 
     stations: list[DWDStation] = []
     weather_coordinator = WeatherDataCoordinator(hass, entry, stations)
     radar_coordinator = RadarDataCoordinator(hass, entry, stations)
+    # Resolve once here; platforms consume runtime_data.locations instead of
+    # re-resolving zones/trackers again for every platform.
+    location_specs = resolve_location_specs(hass, entry)
 
-    weathernext_coordinator = None
     cams_coordinator = None
-    if entry.options.get(CONF_ENABLE_WEATHERNEXT):
-        from . import wnauth
-
-        if wnauth.has_credentials(creds):
-            from .weathernext_coordinator import WeatherNextCoordinator
-
-            weathernext_coordinator = WeatherNextCoordinator(hass, entry, creds)
-        else:
-            _LOGGER.warning(
-                "WeatherNext 3 is enabled for %s but no Google account is "
-                "signed in; open the integration options and use "
-                "'Sign in with Google'",
-                entry.entry_id,
-            )
     if entry.options.get(CONF_ENABLE_CAMS_UV) and creds.get("cams_api_token"):
         from .cams_coordinator import CamsCoordinator
 
@@ -100,7 +125,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         weather_coordinator=weather_coordinator,
         radar_coordinator=radar_coordinator,
         stations=stations,
-        weathernext_coordinator=weathernext_coordinator,
+        locations=location_specs,
         cams_coordinator=cams_coordinator,
     )
 
@@ -114,7 +139,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 "warning_level": 0,
                 "warning_count": 0,
             }
-            for loc in resolve_location_specs(hass, entry)
+            for loc in location_specs
         }
     }
 
@@ -135,12 +160,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         f"{DOMAIN}_initial_radar_refresh_{entry.entry_id}",
     )
 
-    if weathernext_coordinator is not None:
-        entry.async_create_background_task(
-            hass,
-            _initial_wn_refresh(weathernext_coordinator),
-            f"{DOMAIN}_initial_wn_refresh_{entry.entry_id}",
-        )
     if cams_coordinator is not None:
         entry.async_create_background_task(
             hass,
@@ -169,7 +188,7 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     NOTE: HA resolves this hook on the integration component (__init__.py),
     NOT on the config flow class.
     """
-    if entry.version > 4:
+    if entry.version > 6:
         # Downgrade from a future version: not supported.
         return False
 
@@ -186,38 +205,43 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 entry, data=data, options=options, version=2
             )
 
-        # v2 -> v3: WeatherNext/CAMS/package keys did not exist; defaults
+        # v2 -> v3: the optional-source toggles did not exist; defaults
         # (all disabled) are applied so the flow only shows them when opened.
         # v1 entries that skipped the v2 toggle defaults get them here too.
         options = {**entry.options}
         for toggle in (
             CONF_ENABLE_FORECAST,
-            CONF_ENABLE_ICON_EU,
             CONF_ENABLE_UV,
             CONF_ENABLE_WARNINGS,
             CONF_ENABLE_AIR_QUALITY,
         ):
             options.setdefault(toggle, True)
-        options.setdefault(CONF_ENABLE_WEATHERNEXT, False)
-        options.setdefault(CONF_ENABLE_WN_OVERLAY, True)
-        options.setdefault(CONF_ENABLE_PKG_SOLAR, False)
-        options.setdefault(CONF_ENABLE_PKG_WIND, False)
-        options.setdefault(CONF_ENABLE_PKG_PROBABILITY, False)
         options.setdefault(CONF_ENABLE_CAMS_UV, False)
-        options.setdefault(CONF_WN_GCP_PROJECT_ID, "")
         hass.config_entries.async_update_entry(entry, options=options, version=3)
 
-    if entry.version < 4:
-        # v3 -> v4: WeatherNext 3 moved from a pasted service-account JSON key
-        # to a Google OAuth2 sign-in. Any stored key can no longer be used (and
-        # could not fetch data anyway), so drop it and turn WN3 back off so the
-        # entry lands in "needs sign-in" rather than failing silently forever.
-        from .credentials import async_remove_credentials
-
-        await async_remove_credentials(hass, entry.entry_id)
+    if entry.version < 5:
+        # v3/v4 -> v5: WeatherNext 3 support was removed entirely. Drop its
+        # option keys (the coordinator, sensors and overlay no longer exist,
+        # so leaving them behind only confuses diagnostics) and its stored
+        # credentials, while keeping credentials for features that remain
+        # (the CAMS token).
         options = {**entry.options}
-        options[CONF_ENABLE_WEATHERNEXT] = False
-        hass.config_entries.async_update_entry(entry, options=options, version=4)
+        for key in WEATHERNEXT_OPTION_KEYS:
+            options.pop(key, None)
+        hass.config_entries.async_update_entry(entry, options=options, version=5)
+        await async_remove_credential_keys(
+            hass, entry.entry_id, WEATHERNEXT_CREDENTIAL_KEYS
+        )
+
+    if entry.version < 6:
+        # v5 -> v6: ICON-EU precipitation was removed. The option drove a
+        # fetcher whose upstream DWD path 404s and whose experimental GRIB
+        # parser never returned a value, so it is dropped rather than left to
+        # rot in diagnostics.
+        options = {**entry.options}
+        for key in OBSOLETE_OPTION_KEYS:
+            options.pop(key, None)
+        hass.config_entries.async_update_entry(entry, options=options, version=6)
 
     _LOGGER.info("Config entry %s migrated to version %s", entry.entry_id, entry.version)
     return True
@@ -230,16 +254,6 @@ async def _initial_radar_refresh(coordinator):
     except Exception as exc:
         _LOGGER.warning(
             "Initial radar refresh failed; will retry on next interval: %s", exc
-        )
-
-
-async def _initial_wn_refresh(coordinator):
-    """First WeatherNext refresh in background (slow first read)."""
-    try:
-        await coordinator.async_refresh()
-    except Exception as exc:
-        _LOGGER.warning(
-            "Initial WeatherNext refresh failed; will retry on next interval: %s", exc
         )
 
 
@@ -361,6 +375,64 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if unload_ok:
         entry.runtime_data = None
     return unload_ok
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Clean up everything this entry owns when the user deletes it.
+
+    Unload deliberately keeps the frame cache (a reload re-uses it), so the
+    persistent bits are released here instead: credentials, the OpenMap
+    overlay, the frames static route and the frame directory.
+    """
+    from .cams_coordinator import async_remove_cache
+    from .credentials import async_remove_credentials
+    from .openmap_bridge import async_unregister_overlay
+    from .radar_coordinator import async_remove_mosmix_store
+
+    try:
+        await async_unregister_overlay(hass)
+    except Exception as exc:  # cleanup must never block removal
+        _LOGGER.debug("OpenMap overlay unregister failed: %s", exc)
+
+    await async_remove_credentials(hass, entry.entry_id)
+    await async_remove_cache(hass, entry.entry_id)
+    await async_remove_mosmix_store(hass, entry.entry_id)
+    await _unregister_frames_path(hass, entry.entry_id)
+
+
+async def _unregister_frames_path(hass: HomeAssistant, entry_id: str) -> None:
+    """Drop the frames static route and delete its cache directory."""
+    registered = hass.data.get(_FRAMES_PATH_REGISTERED_KEY)
+    if registered is not None:
+        registered.discard(entry_id)
+
+    if hass.http is not None:
+        try:
+            router = hass.http.app.router
+            url = frames_url_prefix(entry_id)
+            # HA registers TWO resources per static path: a StaticResource for
+            # file serving plus a PlainResource route. Both carry the same
+            # canonical, so remove every match instead of stopping at the
+            # first one (a leftover route kept answering after removal).
+            for resource in list(router.resources()):
+                if getattr(resource, "canonical", None) != url:
+                    continue
+                # aiohttp's UrlDispatcher has no public unregister; removing
+                # from both the index and the resource list is the documented
+                # inverse of register_resource().
+                try:
+                    router.unindex_resource(resource)
+                except (KeyError, ValueError):
+                    pass
+                try:
+                    router._resources.remove(resource)
+                except ValueError:
+                    pass
+        except Exception as exc:  # cleanup is best-effort
+            _LOGGER.debug("Frames route unregister failed for %s: %s", entry_id, exc)
+
+    cache_dir = frames_cache_dir(hass.config.path(""), entry_id)
+    await asyncio.to_thread(shutil.rmtree, cache_dir, True)
 
 
 async def async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:

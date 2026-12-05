@@ -9,7 +9,6 @@
           "device_trackers": "Gerätetracker",
           "scan_interval": "Aktualisierungsintervall (Sekunden)",
           "enable_forecast": "MOSMIX-S-Vorhersage aktivieren (stündlich)",
-          "enable_icon_eu": "ICON-EU phasengetrennten Niederschlag aktivieren",
           "enable_uv": "UV-Index aktivieren (Open-Meteo)",
           "enable_warnings": "DWD-Unwetterwarnungen aktivieren",
           "enable_air_quality": "Luftqualitätsindex aktivieren (Open-Meteo)",
@@ -18,52 +17,23 @@
         "sections": {
           "advanced": {
             "name": "Erweitert / Experimentell",
-            "description": "Optionale globale Datenquellen mit hoher Auflösung. WeatherNext 3 benötigt ein Google-Konto mit Zugriff auf die WeatherNext-Daten; CAMS UV benötigt ein kostenloses ADS-Token (siehe Rainradar-README).",
+            "description": "Optionale Datenquellen, die ein eigenes Konto benötigen. CAMS UV benötigt ein kostenloses ADS-Token (siehe Rainradar-README).",
             "data": {
-              "enable_weathernext": "WeatherNext 3 aktivieren (globale Vorhersage, 64-teiliges Ensemble)",
-              "wn_sign_in_google": "Mit Google anmelden",
-              "enable_wn_overlay": "Globaler WeatherNext-Niederschlagsoverlay (48h @ 1h)",
-              "enable_pkg_solar": "Solar-Paket (Einstrahlung, Direktstrahlung, Wolkenschichten)",
-              "enable_pkg_wind": "Wind-Paket (Windgeschwindigkeit und -richtung in 100 m)",
-              "enable_pkg_probability": "Wahrscheinlichkeits-Paket (24h Regen-/Frost-/Hitze-Risiko)",
               "enable_cams_uv": "CAMS UV-Index (bewölkt, präzise, global)",
               "cams_api_token": "ADS-API-Token (siehe README zur Erstellung)",
-              "wn_credentials_status": "WeatherNext-Konto",
               "cams_credentials_status": "Status der CAMS-Zugangsdaten"
             },
             "data_description": {
-              "wn_sign_in_google": "Aktivieren, um dich mit dem Google-Konto anzumelden, das Zugriff auf die WeatherNext-Daten hat. Öffnet den Google-Zustimmungsbildschirm in einem neuen Fenster.",
               "cams_api_token": "Format 'user@host:key'. Leer lassen, um das gespeicherte Token zu behalten."
             }
           }
         }
-      },
-      "auth": {
-        "title": "Mit Google anmelden"
-      },
-      "creation": {
-        "title": "Anmeldung wird abgeschlossen"
       }
     },
-    "auth": {
-      "description": "Wähle das Google-Konto aus, dem der Zugriff auf die WeatherNext-Daten gewährt wurde (siehe Rainradar-README), und bestätige die Lese-Berechtigung für Cloud Storage.\n\nDieses Fenster schließt sich automatisch, sobald du fertig bist. Falls nicht, erlaube Pop-ups für Home Assistant in deinem Browser."
-    },
     "abort": {
-      "single_instance_allowed": "Nur eine Rainradar-Konfiguration ist erlaubt.",
-      "reauth_successful": "Erfolgreich mit Google angemeldet. WeatherNext 3 ist wieder verbunden.",
-      "reauth_started": "Ein Google-Anmeldedialog wurde gestartet. Falls er sich nicht geöffnet hat, öffne Einstellungen > Geräte & Dienste und nutze die Karte 'Aufmerksamkeit erforderlich' für Rainradar.",
-      "authorize_rejected": "Die Google-Anmeldung wurde abgelehnt oder abgebrochen.",
-      "missing_google_credentials": "Es ist kein Google-OAuth-Client konfiguriert. Lege zuerst einen unter Einstellungen > Geräte & Dienste > Anwendungsanmeldedaten an (siehe Rainradar-README).",
-      "authorize_url_failed": "Die Google-Anmelde-URL konnte nicht erstellt werden. Prüfe die Anwendungsanmeldedaten und lade Home Assistant neu.",
-      "token_exchange_failed": "Google hat die Anmeldung abgelehnt. Prüfe den OAuth-Client und dessen registrierte Redirect-URI und versuche es erneut.",
-      "no_refresh_token": "Google hat kein Refresh-Token zurückgegeben. Entziehe der App in deinen Google-Kontoeinstellungen den Zugriff und melde dich erneut an."
+      "single_instance_allowed": "Nur eine Rainradar-Konfiguration ist erlaubt."
     },
     "error": {
-      "sign_in_required": "Aktiviere WeatherNext 3 und 'Mit Google anmelden', um dein Google-Konto zu verbinden.",
-      "invalid_credentials": "Google hat die gespeicherten Zugangsdaten abgelehnt. Melde dich erneut mit Google an.",
-      "allowlist_pending": "WeatherNext-Zugriff noch nicht freigegeben – Google-Datenantrag stellen und auf Freischaltung warten (5-7 Tage).",
-      "http_500": "Google Cloud Storage meldet einen Serverfehler; später erneut versuchen.",
-      "no_data_found": "Keine WeatherNext-Daten der letzten 8 Stunden gefunden.",
       "cams_token_required": "CAMS UV benötigt ein ADS-API-Token.",
       "invalid_token_format": "Das ADS-Token hat das Format 'user@example.com:geheimnis'."
     }
@@ -77,7 +47,6 @@
           "device_trackers": "Gerätetracker",
           "scan_interval": "Aktualisierungsintervall (Sekunden)",
           "enable_forecast": "MOSMIX-S-Vorhersage aktivieren (stündlich)",
-          "enable_icon_eu": "ICON-EU phasengetrennten Niederschlag aktivieren",
           "enable_uv": "UV-Index aktivieren (Open-Meteo)",
           "enable_warnings": "DWD-Unwetterwarnungen aktivieren",
           "enable_air_quality": "Luftqualitätsindex aktivieren (Open-Meteo)",
@@ -86,34 +55,18 @@
         "sections": {
           "advanced": {
             "name": "Erweitert / Experimentell",
-            "description": "Optionale globale Datenquellen mit hoher Auflösung. WeatherNext 3 benötigt ein Google-Konto mit Zugriff auf die WeatherNext-Daten; CAMS UV benötigt ein kostenloses ADS-Token (siehe Rainradar-README).",
+            "description": "Optionale Datenquellen, die ein eigenes Konto benötigen. CAMS UV benötigt ein kostenloses ADS-Token (siehe Rainradar-README).",
             "data": {
-              "enable_weathernext": "WeatherNext 3 aktivieren (globale Vorhersage, 64-teiliges Ensemble)",
-              "wn_sign_in_google": "Mit Google anmelden",
-              "enable_wn_overlay": "Globaler WeatherNext-Niederschlagsoverlay (48h @ 1h)",
-              "enable_pkg_solar": "Solar-Paket (Einstrahlung, Direktstrahlung, Wolkenschichten)",
-              "enable_pkg_wind": "Wind-Paket (Windgeschwindigkeit und -richtung in 100 m)",
-              "enable_pkg_probability": "Wahrscheinlichkeits-Paket (24h Regen-/Frost-/Hitze-Risiko)",
               "enable_cams_uv": "CAMS UV-Index (bewölkt, präzise, global)",
               "cams_api_token": "ADS-API-Token (siehe README zur Erstellung)",
-              "wn_credentials_status": "WeatherNext-Konto",
               "cams_credentials_status": "Status der CAMS-Zugangsdaten"
             },
             "data_description": {
-              "wn_sign_in_google": "Aktivieren, um dein Google-Konto erneut zu autorisieren. Speichert diese Optionen und öffnet den Google-Zustimmungsbildschirm.",
               "cams_api_token": "Format 'user@host:key'. Leer lassen, um das gespeicherte Token zu behalten."
             }
           }
         }
       }
-    },
-    "abort": {
-      "reauth_started": "Ein Google-Anmeldedialog wird geöffnet. Deine Rainradar-Einstellungen werden übernommen, sobald du ihn dort bestätigst. Falls er sich nicht öffnet, öffne Einstellungen > Geräte & Dienste und nutze die Karte 'Aufmerksamkeit erforderlich' für Rainradar."
-    },
-    "error": {
-      "missing_google_credentials": "Es ist kein Google-OAuth-Client konfiguriert. Lege zuerst einen unter Einstellungen > Geräte & Dienste > Anwendungsanmeldedaten an (Domäne: Rainradar).",
-      "authorize_url_failed": "Die Google-Anmelde-URL konnte nicht erstellt werden. Prüfe, ob für diese Home-Instanz eine externe URL konfiguriert ist.",
-      "sign_in_failed": "Die Google-Anmeldung konnte nicht gestartet werden. Bitte versuche es erneut."
     }
   }
 }

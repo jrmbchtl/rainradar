@@ -2,6 +2,10 @@
 
 Rainradar is a [Home Assistant](https://www.home-assistant.io/) integration that brings the **Deutscher Wetterdienst (DWD)** rain radar and station data directly into your dashboard. It combines a Python backend with an embedded LitElement + Leaflet frontend card.
 
+![Version](https://img.shields.io/badge/version-0.8.0-blue)
+![Home Assistant](https://img.shields.io/badge/Home%20Assistant-2026.9.0%2B-blue)
+![License](https://img.shields.io/badge/license-MIT-green)
+
 No API keys and no accounts required — radar and station data comes from free
 DWD sources, and the UV index comes from Open-Meteo's free air-quality endpoint
 (which serves the CAMS global UV fields).
@@ -30,14 +34,20 @@ The radar composite is Germany-only, but the integration asks the WMS for a bbox
 
 ## Installation
 
-### HACS (recommended)
+### Marketplace (recommended)
 
-1. Ensure [HACS](https://hacs.xyz/) is installed in your Home Assistant
-2. Add this repository as a custom repository in HACS:
-   - URL: `https://github.com/jorim/rainradar`
-   - Category: Integration
-3. Search for "Rainradar" in HACS and install
-4. Restart Home Assistant
+The Marketplace is built into Home Assistant 2026.11 and newer, where it replaces
+HACS. There is nothing to install first.
+
+1. Go to **Settings → Marketplace** and accept the community-content warning on
+   first use.
+2. Search for "Rainradar". If it is not in the catalog yet, select
+   **Add from link** in the top-right corner, enter
+   `https://github.com/jorim/rainradar`, and add it as an **Integration**.
+3. Open the Rainradar page and select **Install**.
+4. Integrations with a config flow usually load immediately. If Home Assistant
+   asks for a restart, restart it and then add the integration under
+   **Settings → Devices & services**.
 
 ### Manual
 

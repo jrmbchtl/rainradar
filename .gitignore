@@ -1,8 +1,28 @@
+# Local-only agent instructions
 AGENTS.md
-node_modules/
+
+# Agent/tooling state (never commit skill indexes or agent config)
+.opencode/
+opencode.json
+.gortex/
+
+# Python environments and caches
+.venv/
 __pycache__/
-*.log
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Frontend dependencies and scratch
+node_modules/
+custom_components/rainradar/frontend/assets/
+
+# Test scratch
+tests/testing_config/rainradar/
+
+# OS/editor noise
 .DS_Store
 *.swp
-*.pyc
-tests/testing_config/rainradar/
+*.log

@@ -596,6 +596,8 @@ async def test_optional_sources_expire_independently_when_radar_is_offline(hass,
         await radar.async_refresh()
     assert radar.last_update_success and not radar.health_state
     assert radar.data["source_updates"]["warnings"] == initial["source_updates"]["warnings"]
-    assert "warning_count" not in radar.data["locations"][phone]
+    # A failed due-fetch reuses the last good set (zero warnings), so the
+    # attributes stay present instead of disappearing for a tick.
+    assert radar.data["locations"][phone]["warning_count"] == 0
     assert "aqi_european" not in radar.data["locations"][home]
     assert radar.data["locations"][phone]["aqi_european"] == 12

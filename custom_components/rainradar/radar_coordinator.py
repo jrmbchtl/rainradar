@@ -496,6 +496,20 @@ class RadarDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 out[loc.loc_key] = hourly
         return out
 
+    def _select_warnings(
+        self, *, enabled: bool, due: bool, result: list[dict] | None
+    ) -> list[dict] | None:
+        """Return the warning set to publish for this tick.
+
+        A due fetch that failed (``result is None``) must reuse the last good
+        list instead of blanking the per-location warning attributes.
+        """
+        if not enabled:
+            return None
+        if due and isinstance(result, list):
+            return result
+        return self._warnings
+
     async def _async_update_data(self) -> dict[str, Any]:
         old_data = self.data or {}
         try:
@@ -557,10 +571,11 @@ class RadarDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._refresh_mosmix(location_specs, now_ts),
                 self._evict_old_frames(),
             )
-            if enable_warnings and not warnings_due:
-                current_warnings = self._warnings
-            else:
-                current_warnings = warnings_res
+            current_warnings = self._select_warnings(
+                enabled=enable_warnings,
+                due=warnings_due,
+                result=warnings_res,
+            )
             result: dict[str, Any] = {
                 "radar_frames": frame_urls,
                 "frame_error": self._last_frame_error,

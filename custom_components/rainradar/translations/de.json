@@ -17,6 +17,9 @@
     },
     "abort": {
       "single_instance_allowed": "Nur eine Rainradar-Konfiguration ist erlaubt."
+    },
+    "error": {
+      "no_locations": "Wähle mindestens eine Zone oder einen Gerätetracker aus."
     }
   },
   "options": {
@@ -33,6 +36,9 @@
           "enable_air_quality": "Luftqualitätsindex aktivieren (Open-Meteo)"
         }
       }
+    },
+    "error": {
+      "no_locations": "Wähle mindestens eine Zone oder einen Gerätetracker aus."
     }
   }
 }

@@ -195,3 +195,102 @@ async def test_options_flow_schema_serializes_for_frontend(hass: HomeAssistant) 
     names = [f["name"] for f in serialized]
     assert CONF_SCAN_INTERVAL in names
     assert "advanced" not in names
+
+
+async def test_second_entry_aborts(hass: HomeAssistant) -> None:
+    """One entry already supports any number of zones/trackers."""
+    existing = MockConfigEntry(
+        domain=DOMAIN, title="Rainradar", version=8, data={}, options={}
+    )
+    existing.add_to_hass(hass)
+
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": config_entries.SOURCE_USER}
+    )
+    assert result["type"] == FlowResultType.ABORT
+    assert result["reason"] == "single_instance_allowed"
+
+
+async def test_user_flow_requires_a_location(hass: HomeAssistant) -> None:
+    """An entry with no zones, trackers or manual locations is useless."""
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": config_entries.SOURCE_USER}
+    )
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        {
+            CONF_ZONES: [],
+            CONF_DEVICE_TRACKERS: [],
+            CONF_SCAN_INTERVAL: 600,
+            "enable_forecast": True,
+            "enable_uv": True,
+            CONF_ENABLE_WARNINGS: True,
+            "enable_air_quality": True,
+        },
+    )
+    assert result["type"] == FlowResultType.FORM
+    assert result["errors"] == {"base": "no_locations"}
+
+
+async def test_options_flow_requires_a_location(hass: HomeAssistant) -> None:
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="Rainradar",
+        version=8,
+        data={},
+        options={
+            CONF_ZONES: [],
+            CONF_DEVICE_TRACKERS: [],
+            "locations": [],
+        },
+    )
+    entry.add_to_hass(hass)
+
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        {
+            CONF_ZONES: [],
+            CONF_DEVICE_TRACKERS: [],
+            CONF_SCAN_INTERVAL: 600,
+            "enable_forecast": True,
+            "enable_uv": True,
+            CONF_ENABLE_WARNINGS: True,
+            "enable_air_quality": True,
+        },
+    )
+    assert result["type"] == FlowResultType.FORM
+    assert result["errors"] == {"base": "no_locations"}
+
+
+async def test_options_flow_allows_manual_locations(hass: HomeAssistant) -> None:
+    """Clearing zones/trackers is fine when a manual location remains."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="Rainradar",
+        version=8,
+        data={},
+        options={
+            CONF_ZONES: [],
+            CONF_DEVICE_TRACKERS: [],
+            "locations": [
+                {"name": "Cabin", "latitude": 52.0, "longitude": 9.0}
+            ],
+        },
+    )
+    entry.add_to_hass(hass)
+
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        {
+            CONF_ZONES: [],
+            CONF_DEVICE_TRACKERS: [],
+            CONF_SCAN_INTERVAL: 600,
+            "enable_forecast": True,
+            "enable_uv": True,
+            CONF_ENABLE_WARNINGS: True,
+            "enable_air_quality": True,
+        },
+    )
+    assert result["type"] == FlowResultType.CREATE_ENTRY

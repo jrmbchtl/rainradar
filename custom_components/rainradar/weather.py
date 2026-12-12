@@ -108,7 +108,10 @@ class RainradarWeatherEntity(CoordinatorEntity, WeatherEntity):
         self._merged_cache: list[dict] | None = None
         self._merged_cache_signature: tuple[Any, ...] | None = None
         self._attr_unique_id = f"{DOMAIN}_{entry.entry_id}_weather_{slug}"
-        self._attr_name = loc_name
+        # The weather entity is the main feature of the location device, so it
+        # takes the device name ("Rainradar <location>") instead of repeating
+        # the location in its own name.
+        self._attr_name = None
         self._attr_device_info = {
             "identifiers": {(DOMAIN, f"{entry.entry_id}_{slug}")},
             "name": f"Rainradar {loc_name}",
@@ -145,8 +148,10 @@ class RainradarWeatherEntity(CoordinatorEntity, WeatherEntity):
             return
         self._forecast_signature = signature
         self._merged_cache_signature = None
-        self.hass.async_create_task(
-            self.async_update_listeners(["daily", "hourly", "twice_daily"])
+        self._entry.async_create_background_task(
+            self.hass,
+            self.async_update_listeners(["daily", "hourly", "twice_daily"]),
+            f"{DOMAIN}_forecast_listeners_{self._attr_unique_id}",
         )
 
     def _forecast_input_signature(self) -> tuple[Any, ...]:

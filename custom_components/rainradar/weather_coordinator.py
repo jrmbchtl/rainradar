@@ -255,20 +255,37 @@ class WeatherDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "longitude": loc.longitude,
                 }
 
-            obs_tasks = {
-                sid: asyncio.create_task(self._fetch_obs(sid))
-                for sid in all_station_ids
-            }
-            daily_tasks = {
-                sid: asyncio.create_task(self._fetch_daily_data(sid))
-                for sid in all_station_ids
-            }
+            station_ids = list(all_station_ids)
+            obs_tasks = [
+                asyncio.create_task(self._fetch_obs(sid)) for sid in station_ids
+            ]
+            daily_tasks = [
+                asyncio.create_task(self._fetch_daily_data(sid))
+                for sid in station_ids
+            ]
+            # Gather both families together. Gathering independently means one
+            # unexpected parser error can no longer leave sibling tasks
+            # unawaited ("Task exception was never retrieved").
+            obs_values, daily_values = await asyncio.gather(
+                asyncio.gather(*obs_tasks, return_exceptions=True),
+                asyncio.gather(*daily_tasks, return_exceptions=True),
+            )
             obs_results: dict[str, dict] = {}
             daily_results: dict[str, dict] = {}
-            for sid, task in obs_tasks.items():
-                obs_results[sid] = await task
-            for sid, task in daily_tasks.items():
-                daily_results[sid] = await task
+            for sid, result in zip(station_ids, obs_values, strict=True):
+                if isinstance(result, BaseException):
+                    _LOGGER.debug(
+                        "CDC observation fetch failed for %s: %s", sid, result
+                    )
+                    obs_results[sid] = {}
+                else:
+                    obs_results[sid] = result
+            for sid, result in zip(station_ids, daily_values, strict=True):
+                if isinstance(result, BaseException):
+                    _LOGGER.debug("CDC daily fetch failed for %s: %s", sid, result)
+                    daily_results[sid] = {}
+                else:
+                    daily_results[sid] = result
 
             # Open-Meteo current for each location (parallel)
             om_results: dict[str, dict | None] = {}

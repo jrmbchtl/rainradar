@@ -120,6 +120,60 @@ OPTIONAL_SENSORS = (
 )
 DEBUG_STATION_SENSORS = ("station_name", "station_id", "station_distance")
 
+# Entity names describe the data point only: HA prepends the device name
+# ("Rainradar <location>"). Keeping a full map also fixes the title-casing
+# artefacts of ``str.title()`` ("Uv Index", "Rain 24H", "Soil Temp 2Cm").
+_SENSOR_DISPLAY_NAMES = {
+    "temperature": "Temperature",
+    "humidity": "Humidity",
+    "wind_speed": "Wind speed",
+    "wind_direction": "Wind direction",
+    "condition": "Condition",
+    "pressure": "Pressure",
+    "dew_point": "Dew point",
+    "cloud_cover": "Cloud cover",
+    "wind_gust": "Wind gust",
+    "precipitation": "Precipitation",
+    "precip_probability": "Precipitation probability",
+    "rain_rate": "Rain rate",
+    "snow_rate": "Snow rate",
+    "fresh_snow": "Fresh snow",
+    "rain_24h": "Rain last 24 h",
+    "snow_24h": "Snow last 24 h",
+    "solar_radiation": "Solar radiation",
+    "sunshine_duration": "Sunshine duration",
+    "visibility": "Visibility",
+    "weather_code": "Weather code",
+    "weather_code_text": "Weather description",
+    "apparent_temperature": "Apparent temperature",
+    "uv_index": "UV index",
+    "uv_index_max": "UV index max",
+    "uv_index_clear_sky": "UV index clear sky",
+    "uv_index_clear_sky_max": "UV index clear sky max",
+    "rain_2h_total": "Rain next 2 h",
+    "rain_slots": "Rain slots",
+    "temperature_forecast_4h": "Temperature forecast (4 h)",
+    "warning_level": "Warning level",
+    "warning_headline": "Warning headline",
+    "warning_count": "Warning count",
+    "ozone": "Ozone",
+    "air_quality": "Air quality",
+    "soil_temp_2cm": "Soil temperature 2 cm",
+    "soil_temp_5cm": "Soil temperature 5 cm",
+    "soil_temp_10cm": "Soil temperature 10 cm",
+    "station_name": "Station name",
+    "station_id": "Station ID",
+    "station_distance": "Station distance",
+}
+
+
+def _sensor_display_name(sensor_key: str) -> str:
+    """Return the short, device-relative entity name for a sensor key."""
+    return _SENSOR_DISPLAY_NAMES.get(
+        sensor_key, sensor_key.replace("_", " ").title()
+    )
+
+
 def _enabled_sensor_keys(entry: ConfigEntry) -> set[str]:
     """Return the per-location sensor keys that are both useful and enabled.
 
@@ -199,7 +253,7 @@ async def async_setup_entry(
                     loc.slug,
                     SensorEntityDescription(
                         key=f"{sensor_key}_{loc.slug}",
-                        name=f"{loc.name} {sensor_key.replace('_', ' ').title()}",
+                        name=_sensor_display_name(sensor_key),
                         native_unit_of_measurement=desc.get("unit"),
                         icon=desc.get("icon"),
                         device_class=desc.get("device_class"),
@@ -232,7 +286,7 @@ async def async_setup_entry(
                     loc.slug,
                     SensorEntityDescription(
                         key=f"{sensor_key}_{loc.slug}",
-                        name=f"{loc.name} {sensor_key.replace('_', ' ').title()}",
+                        name=_sensor_display_name(sensor_key),
                         native_unit_of_measurement=desc.get("unit"),
                         icon=desc.get("icon"),
                         device_class=desc.get("device_class"),
@@ -475,7 +529,8 @@ class RainradarDebugStationSensor(CoordinatorEntity, SensorEntity):
 
 class RainradarRainSlotsSensor(CoordinatorEntity, SensorEntity):
     _attr_has_entity_name = True
-    _unrecorded_attributes = frozenset({"slots"})
+    _attr_name = "Rain slots"
+    _unrecorded_attributes = frozenset({"slots", "next_rain"})
 
     def __init__(
         self,
@@ -518,6 +573,7 @@ class RainradarRainSlotsSensor(CoordinatorEntity, SensorEntity):
 
 class RainradarTemperatureForecastSensor(CoordinatorEntity, SensorEntity):
     _attr_has_entity_name = True
+    _attr_name = "Temperature forecast (4 h)"
     _unrecorded_attributes = frozenset({"forecast"})
 
     def __init__(

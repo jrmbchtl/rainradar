@@ -85,6 +85,40 @@ async def test_station_sensors_are_diagnostic(
     assert entry.entity_category == EntityCategory.DIAGNOSTIC
 
 
+async def test_friendly_names_are_device_relative(
+    hass: HomeAssistant, mock_config_entry
+) -> None:
+    """The device name supplies the location; entity names must not repeat it."""
+    mock_config_entry.add_to_hass(hass)
+    await _setup(hass, mock_config_entry)
+
+    from homeassistant.helpers import entity_registry as er
+
+    registry = er.async_get(hass)
+    entry_id = mock_config_entry.entry_id
+    expected = {
+        ("sensor", f"rainradar_{entry_id}_zone_home_temperature"): (
+            "Rainradar Home Temperature"
+        ),
+        ("sensor", f"rainradar_{entry_id}_zone_home_rain_slots"): (
+            "Rainradar Home Rain slots"
+        ),
+        ("sensor", f"rainradar_{entry_id}_zone_home_temperature_forecast_4h"): (
+            "Rainradar Home Temperature forecast (4 h)"
+        ),
+        ("weather", f"rainradar_{entry_id}_weather_zone_home"): (
+            "Rainradar Home"
+        ),
+    }
+    for (domain, unique_id), expected_name in expected.items():
+        entity_id = registry.async_get_entity_id(domain, DOMAIN, unique_id)
+        assert entity_id, f"{unique_id} missing"
+        state = hass.states.get(entity_id)
+        assert state is not None, f"{entity_id} has no state"
+        assert state.attributes["friendly_name"] == expected_name
+        assert "Home Home" not in state.attributes["friendly_name"]
+
+
 async def test_diagnostics_redacts_and_reports(
     hass: HomeAssistant, mock_config_entry
 ) -> None:

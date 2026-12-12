@@ -88,6 +88,17 @@ def _result_options(
     }
 
 
+def _has_location_input(
+    user_input: dict[str, Any], current_locations: list
+) -> bool:
+    """Return True when the flow would leave at least one location behind."""
+    return bool(
+        normalize_entity_list(user_input.get(CONF_ZONES))
+        or normalize_entity_list(user_input.get(CONF_DEVICE_TRACKERS))
+        or current_locations
+    )
+
+
 class RainradarConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Handle the rainradar config flow."""
 
@@ -99,12 +110,20 @@ class RainradarConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return []
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None):
+        if self._async_current_entries():
+            # One entry already supports any number of zones/trackers.
+            return self.async_abort(reason="single_instance_allowed")
+
+        errors: dict[str, str] = {}
         if user_input is not None:
-            return self.async_create_entry(
-                title="Rainradar",
-                data={},
-                options=_result_options(user_input, current_locations=[]),
-            )
+            if not _has_location_input(user_input, current_locations=[]):
+                errors["base"] = "no_locations"
+            else:
+                return self.async_create_entry(
+                    title="Rainradar",
+                    data={},
+                    options=_result_options(user_input, current_locations=[]),
+                )
 
         return self.async_show_form(
             step_id="user",
@@ -114,6 +133,7 @@ class RainradarConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 scan_interval=DEFAULT_SCAN_INTERVAL,
                 toggles={},
             ),
+            errors=errors,
         )
 
     @staticmethod
@@ -146,13 +166,17 @@ class RainradarOptionsFlow(config_entries.OptionsFlow):
         scan_interval = entry.options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)
         toggles = {key: entry.options.get(key, True) for key in ENABLE_TOGGLE_KEYS}
 
+        errors: dict[str, str] = {}
         if user_input is not None:
-            return self.async_create_entry(
-                title="",
-                data=_result_options(
-                    user_input, current_locations=current_locations
-                ),
-            )
+            if not _has_location_input(user_input, current_locations):
+                errors["base"] = "no_locations"
+            else:
+                return self.async_create_entry(
+                    title="",
+                    data=_result_options(
+                        user_input, current_locations=current_locations
+                    ),
+                )
 
         return self.async_show_form(
             step_id="init",
@@ -162,4 +186,5 @@ class RainradarOptionsFlow(config_entries.OptionsFlow):
                 scan_interval=scan_interval,
                 toggles=toggles,
             ),
+            errors=errors,
         )

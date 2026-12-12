@@ -78,3 +78,25 @@ def test_warning_headline_of_highest():
     ]
     assert warning_headline_from_warnings(warnings) == "extreme"
     assert warning_headline_from_warnings([]) is None
+
+
+async def test_warning_selection_keeps_last_good_on_failed_refresh(
+    hass, mock_config_entry
+) -> None:
+    """A failed due-fetch must reuse the last good set, not blank it."""
+    from custom_components.rainradar.radar_coordinator import RadarDataCoordinator
+
+    coordinator = RadarDataCoordinator(hass, mock_config_entry)
+    previous = [{"warnId": "old", "level": 2}]
+    coordinator._warnings = previous
+
+    assert coordinator._select_warnings(
+        enabled=True, due=True, result=None
+    ) is previous
+    assert coordinator._select_warnings(enabled=True, due=True, result=[]) == []
+    assert coordinator._select_warnings(
+        enabled=True, due=False, result=None
+    ) is previous
+    assert coordinator._select_warnings(
+        enabled=False, due=False, result=None
+    ) is None

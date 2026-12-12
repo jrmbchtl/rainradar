@@ -11,6 +11,14 @@ KML_HEADER = """<?xml version="1.0" encoding="UTF-8"?>
      xmlns:dwd="https://opendata.dwd.de/weather/lib/pointforecast_dwd_extension_V1_0.xsd">
 <Document>
 <name>MOSMIX_S_2026090607_240.kml</name>
+<ExtendedData><dwd:ProductDefinition>
+<dwd:IssueTime>2026-09-06T07:00:00Z</dwd:IssueTime>
+<dwd:ForecastTimeSteps>
+<dwd:TimeStep>2026-09-06T08:00:00Z</dwd:TimeStep>
+<dwd:TimeStep>2026-09-06T09:00:00Z</dwd:TimeStep>
+<dwd:TimeStep>2026-09-06T10:00:00Z</dwd:TimeStep>
+<dwd:TimeStep>2026-09-06T11:00:00Z</dwd:TimeStep>
+</dwd:ForecastTimeSteps></dwd:ProductDefinition></ExtendedData>
 """
 
 KML_FOOTER = """</Document>

@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock, patch
 
+from pytest_homeassistant.common import MockConfigEntry
+
+from custom_components.rainradar.const import DOMAIN, UV_SCAN_INTERVAL, LocationSpec
 from custom_components.rainradar.openmeteo import fetch_openmeteo_uv
+from custom_components.rainradar.weather_coordinator import WeatherDataCoordinator
 
 
 class _FakeResponse:
@@ -36,8 +41,9 @@ class _FakeSession:
 def _hourly_payload(now: datetime, uv: list, clear: list) -> dict:
     times = [now + timedelta(hours=offset - 1) for offset in range(len(uv))]
     return {
+        "timezone": "UTC",
         "hourly": {
-            "time": [t.strftime("%Y-%m-%dT%H:%M") for t in times],
+            "time": [int(t.timestamp()) for t in times],
             "uv_index": uv,
             "uv_index_clear_sky": clear,
         }
@@ -77,7 +83,7 @@ async def test_fetch_uv_requests_air_quality_endpoint() -> None:
     assert session.url is not None
     assert "air-quality-api.open-meteo.com" in session.url
     assert "uv_index,uv_index_clear_sky" in session.url
-    assert "timezone=UTC" in session.url
+    assert "timezone=auto&timeformat=unixtime" in session.url
 
 
 async def test_fetch_uv_returns_none_on_http_error() -> None:
@@ -108,7 +114,7 @@ async def test_coordinator_merges_air_quality_uv(hass) -> None:
     """End-to-end: the AQ payload lands in location data and drives sensors."""
     from unittest.mock import AsyncMock, patch
 
-    from pytest_homeassistant_custom_component.common import MockConfigEntry
+    from pytest_homeassistant.common import MockConfigEntry
 
     from custom_components.rainradar.const import DOMAIN
     from tests.test_init import _patch_network
@@ -162,7 +168,29 @@ async def test_coordinator_merges_air_quality_uv(hass) -> None:
     from homeassistant.helpers import entity_registry as er
 
     registry = er.async_get(hass)
-    uid = "rainradar_zone_home_uv_index"
+    uid = f"rainradar_{entry.entry_id}_zone_home_uv_index"
     entity_id = registry.async_get_entity_id("sensor", DOMAIN, uid)
     assert entity_id
     assert hass.states.get(entity_id).state == "4.2"
+
+
+async def test_failed_uv_check_keeps_series_and_respects_hourly_cadence(hass, freezer):
+    freezer.move_to("2026-12-11T12:00:00Z")
+    ts = datetime.now(UTC).timestamp()
+    data = {"uv_index": 1, "timezone": "Europe/Berlin", "uv_hourly": [
+        {"ts": ts, "uv_index": 1}, {"ts": ts + 3600, "uv_index": 2}]}
+    fetch = AsyncMock(side_effect=[data, None, None])
+    entry = MockConfigEntry(domain=DOMAIN)
+    entry.add_to_hass(hass)
+    weather = WeatherDataCoordinator(hass, entry, [])
+    loc = LocationSpec("phone", "Phone", "device_tracker.phone", 52.0, 13.0, "phone")
+    with patch("custom_components.rainradar.weather_coordinator.fetch_openmeteo_uv", fetch):
+        assert (await weather._fetch_uv(loc))[1]["uv_index"] == 1
+        freezer.tick(UV_SCAN_INTERVAL)
+        assert (await weather._fetch_uv(loc))[1]["uv_index"] == 2
+        freezer.tick(600)
+        assert (await weather._fetch_uv(loc))[1]["uv_index"] == 2
+        assert fetch.await_count == 2
+        assert weather._uv_cache["phone"].updated_at == ts
+        # The previous site's forecast cannot stand in for a moved tracker.
+        assert (await weather._fetch_uv(loc._replace(latitude=51.0)))[1] is None

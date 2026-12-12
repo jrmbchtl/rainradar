@@ -80,5 +80,13 @@ def test_latlon_to_radar_pixel_bounds():
 
 
 def test_pixel_intensity_known_colors():
-    assert pixel_intensity(255, 0, 0) == 30.0  # red band
+    assert pixel_intensity(255, 0, 0) == 37.5  # midpoint of 30-45 mm/h
     assert pixel_intensity(0, 0, 255) == 150.0  # blue band
+
+
+def test_all_dwd_radar_bands():
+    # Published GetStyles colors and their mm/h representatives, in band order.
+    colors = "33ffff 1acc9a 019934 4db31b 99cc01 cce601 ffff01 ffc401 ff8901 ff4501 fe0000 e5004c cc0098 6600cb 0000fe".split()
+    rates = [0.15, 0.3, 0.7, 1.5, 2.5, 4, 6.25, 8.75, 12.5, 22.5, 37.5, 60, 87.5, 125, 150]
+    for color, rate in zip(colors, rates, strict=True):
+        assert abs(pixel_intensity(*bytes.fromhex(color)) - rate) < 1e-9

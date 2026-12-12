@@ -1,20 +1,23 @@
 {
   "domain": "rainradar",
   "name": "Rainradar",
+  "after_dependencies": [
+    "lovelace"
+  ],
   "codeowners": [
-    "@jorim"
+    "@jrmbchtl"
   ],
   "config_flow": true,
   "dependencies": [
     "http"
   ],
-  "documentation": "https://github.com/jorim/rainradar",
+  "documentation": "https://github.com/jrmbchtl/rainradar",
   "integration_type": "hub",
   "iot_class": "cloud_polling",
-  "issue_tracker": "https://github.com/jorim/rainradar/issues",
+  "issue_tracker": "https://github.com/jrmbchtl/rainradar/issues",
   "loggers": [
     "custom_components.rainradar"
   ],
   "requirements": [],
-  "version": "0.8.0"
+  "version": "0.9.0"
 }

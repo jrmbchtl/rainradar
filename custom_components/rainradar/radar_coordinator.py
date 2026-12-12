@@ -6,8 +6,10 @@ from datetime import UTC, datetime, timedelta
 import logging
 import os
 from pathlib import Path
+import tempfile
 import time
 from typing import Any
+import xml.etree.ElementTree as ET
 
 import aiohttp
 from homeassistant.config_entries import ConfigEntry
@@ -25,17 +27,19 @@ from .const import (
     CONF_SCAN_INTERVAL,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
+    DWD_WMS_BASE,
     DWD_WMS_RADAR_LAYER,
     DWD_WMS_RADAR_STYLE,
     DWD_WMS_VERSION,
-    FORECAST_SCAN_INTERVAL,
     FRAME_INTERVAL_MIN,
+    GERMANY_BBOX_LONLAT,
     NOWCAST_FRAMES,
     PAST_FRAMES,
     RADAR_BBOX_MERCATOR,
     RADAR_IMG_HEIGHT,
     RADAR_IMG_WIDTH,
     WARNINGS_SCAN_INTERVAL,
+    LocationSpec,
     frames_cache_dir,
     frames_url_prefix,
     latlon_to_radar_pixel,
@@ -43,7 +47,7 @@ from .const import (
     resolve_location_specs,
     safe_frame_filename,
 )
-from .mosmix import fetch_mosmix_forecasts, get_mosmix_station_ids
+from .mosmix import fetch_mosmix_run, fetch_mosmix_stations, next_mosmix_check
 from .openmeteo import fetch_openmeteo_air_quality
 from .station_mapping import DWDStation, find_nearest_stations
 from .warnings import (
@@ -61,6 +65,7 @@ AIR_QUALITY_FIELDS = (
     "pm2_5",
     "pm10",
     "nitrogen_dioxide",
+    "ozone",
 )
 
 
@@ -82,7 +87,7 @@ def _frame_timestamp(ts: str) -> float:
 
 def _slots_from_pixels(
     pixels: list[tuple[str, tuple[int, int, int, int] | None]],
-) -> tuple[list[dict[str, float]], float]:
+) -> tuple[list[dict[str, float]], float] | None:
     """Build rain slots and the 2 h total from per-frame pixel samples."""
     slots: list[dict[str, float]] = []
     slot_start: float | None = None
@@ -95,18 +100,20 @@ def _slots_from_pixels(
             slot_start = None
 
     for ts_str, px in pixels:
-        if not ts_str:
-            _close_slot(0)
-            continue
-        if px is None:
-            _close_slot(_frame_timestamp(ts_str))
-            continue
+        if not ts_str or px is None:
+            return None
         r, g, b, a = px
         if a > 0:
-            ft = _frame_timestamp(ts_str)
+            rate = pixel_intensity(r, g, b)
+            if rate is None:  # e.g. the WMS contour line
+                return None
             if slot_start is None:
-                slot_start = ft
-            total_mm += pixel_intensity(r, g, b) * (FRAME_INTERVAL_MIN / 60.0)
+                slot_start = _frame_timestamp(ts_str)
+            total_mm += rate * (FRAME_INTERVAL_MIN / 60.0)
+        elif min(r, g, b) < 250:
+            # Neutralization keeps the provider's RGB: grey means no coverage,
+            # transparent white is the published dry band.
+            return None
         else:
             _close_slot(_frame_timestamp(ts_str))
 
@@ -146,7 +153,6 @@ def _sample_frames(
     return sampled
 
 
-
 class RadarDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     """Slow coordinator for radar frames and forecast data.
 
@@ -160,7 +166,6 @@ class RadarDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self,
         hass: HomeAssistant,
         entry: ConfigEntry,
-        stations: list[DWDStation],
     ) -> None:
         self.entry = entry
         scan_interval = entry.options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)
@@ -171,27 +176,22 @@ class RadarDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             name=f"{DOMAIN}_radar",
             update_interval=timedelta(seconds=scan_interval),
         )
-        self._stations = stations
-        self._health_state = True
-        self._last_warning_ts: float = 0
+        self._mosmix_stations: list[DWDStation] = []
         self._cache_dir: Path = frames_cache_dir(hass.config.path(""), entry.entry_id)
         self._url_prefix: str = frames_url_prefix(entry.entry_id)
         self._last_frame_error: str | None = None
-        self._cache_reprocessed = False
+        self._frame_limit = hass.data.setdefault(f"{DOMAIN}_frame_limit", asyncio.Semaphore(4))
+        self._warnings: list[dict] | None = None
         self._last_fetch: dict[str, float] = {}
-        # MOSMIX is a ~630 MB download; persist the per-location result so a
+        # MOSMIX expands to ~630 MB of KML; persist the per-location result so a
         # restart inside the same hourly run window does not re-download it.
         self._mosmix_store: Store = Store(
             hass, 1, f"{DOMAIN}_mosmix_{entry.entry_id}", private=True
         )
-        self._cached_mosmix: dict[str, list[dict]] | None = None
+        self._cached_mosmix: dict[str, list[dict]] = {}
+        self._mosmix_positions: dict[str, list[float]] = {}
+        self._mosmix_checked_at = 0.0
         self._mosmix_hydrated = False
-        try:
-            from importlib.util import find_spec
-
-            self._pil_available = find_spec("PIL") is not None
-        except (ImportError, ValueError):
-            self._pil_available = False
 
     def _fetch_due(self, key: str, interval: int) -> bool:
         """Return True when ``key`` has not been refreshed for ``interval`` s."""
@@ -210,31 +210,55 @@ class RadarDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return
         if not isinstance(stored, dict):
             return
-        saved_at = stored.get("saved_at")
-        by_location = stored.get("by_location")
-        if not isinstance(saved_at, (int, float)) or not isinstance(by_location, dict):
+        issue, checked = stored.get("issue_time"), stored.get("checked_at")
+        if not isinstance(issue, (float, int)) or not isinstance(checked, (float, int)):
+            return  # Older stores used CDC IDs or inferred their issue time.
+        positions, forecasts = stored.get("positions"), stored.get("by_location")
+        if not isinstance(positions, dict) or not isinstance(forecasts, dict):
             return
-        if (time.time() - saved_at) >= FORECAST_SCAN_INTERVAL:
-            return
+        self._last_fetch["mosmix"] = issue
+        self._mosmix_checked_at = checked
+        self._cached_mosmix = forecasts
+        self._mosmix_positions = positions
+
+    async def _refresh_mosmix(self, locations: list[LocationSpec], now: float) -> bool:
+        if not self.entry.options.get(CONF_ENABLE_FORECAST, True):
+            return False
+        positions = {loc.loc_key: [loc.latitude, loc.longitude] for loc in locations}
+        issue = self._last_fetch.get("mosmix", 0)
+        if not positions or (
+            positions == self._mosmix_positions and now < next_mosmix_check(issue, self._mosmix_checked_at)
+        ):
+            return False
+        if not self._mosmix_stations:
+            self._mosmix_stations = await fetch_mosmix_stations(self._session)
+        candidates = {}
+        for loc in locations:
+            nearest = find_nearest_stations(loc.latitude, loc.longitude, self._mosmix_stations)
+            candidates[loc.loc_key] = [station.station_id for station, _ in nearest]
+        ids = {sid for group in candidates.values() for sid in group}
+        if not (run := await fetch_mosmix_run(self._session, ids)):
+            return False
+        issue, forecasts = run
+        if issue < self._last_fetch.get("mosmix", 0):
+            return False
+        by_location = {}
+        for key, group in candidates.items():
+            for station_id in group:
+                if forecast := forecasts.get(station_id):
+                    by_location[key] = forecast
+                    break
+        self._last_fetch["mosmix"] = issue
+        self._mosmix_checked_at = now
         self._cached_mosmix = by_location
-        # Treat hydration as the fetch for cadence purposes: the next download
-        # happens when the saved result is one full interval old.
-        self._last_fetch["mosmix"] = float(saved_at)
-
-    async def _persist_mosmix(self, by_location: dict[str, list[dict]]) -> None:
+        self._mosmix_positions = positions
         try:
-            await self._mosmix_store.async_save(
-                {"saved_at": time.time(), "by_location": by_location}
-            )
-        except Exception as exc:  # persistence is best-effort
+            await self._mosmix_store.async_save({
+                "issue_time": issue, "checked_at": now, "positions": positions, "by_location": by_location,
+            })
+        except Exception as exc:
             _LOGGER.debug("MOSMIX store save failed: %s", exc)
-
-    async def async_remove_store(self) -> None:
-        """Delete the persisted MOSMIX result (entry removal)."""
-        try:
-            await self._mosmix_store.async_remove()
-        except Exception as exc:  # cleanup is best-effort
-            _LOGGER.debug("MOSMIX store removal failed: %s", exc)
+        return bool(by_location)
 
     @property
     def _session(self) -> aiohttp.ClientSession:
@@ -243,177 +267,130 @@ class RadarDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     @property
     def health_state(self) -> bool:
-        return self._health_state
+        return self.last_update_success and bool((self.data or {}).get("radar_frames", {}).get("nowcast")) and not self._last_frame_error
 
     async def _generate_radar_timestamps(self) -> dict[str, list[str]]:
-        now = datetime.now(UTC)
-        now_radar = now.replace(minute=(now.minute // 5) * 5, second=0, microsecond=0)
-        radar: list[str] = []
-        for i in range(PAST_FRAMES, 0, -1):
-            radar.append(
-                (now_radar - timedelta(minutes=FRAME_INTERVAL_MIN * i)).strftime(
-                    "%Y-%m-%dT%H:%M:%SZ"
-                )
-            )
-        for i in range(NOWCAST_FRAMES):
-            radar.append(
-                (now_radar + timedelta(minutes=FRAME_INTERVAL_MIN * i)).strftime(
-                    "%Y-%m-%dT%H:%M:%SZ"
-                )
-            )
-        return {"past": radar[:PAST_FRAMES], "nowcast": radar[PAST_FRAMES:]}
+        # RV's published WMS time extent ends at the run's +120 min forecast.
+        # Using the wall clock can promote a prediction while DWD is delayed.
+        url = ("https://maps.dwd.de/geoserver/dwd/Niederschlagsradar/wms"
+               f"?service=WMS&request=GetCapabilities&version={DWD_WMS_VERSION}")
+        async with asyncio.timeout(15), self._session.get(url, headers={"Accept-Encoding": "identity"}) as resp:
+            resp.raise_for_status()
+            root = ET.fromstring(await resp.read())
+        extent = root.find(".//Layer[Name='Niederschlagsradar']/Extent[@name='time']")
+        if extent is None or not extent.text:
+            raise ValueError("Missing DWD radar time extent")
+        _start, end, step = extent.text.strip().split("/")
+        if step != "PT5M":
+            raise ValueError(f"Unexpected radar frame interval: {step}")
+        issue = datetime.fromisoformat(end).astimezone(UTC) - timedelta(hours=2)
+        if abs(datetime.now(UTC) - issue) > timedelta(minutes=30):
+            raise ValueError(f"DWD radar run is not current: {issue.isoformat()}")
+        def timestamp(offset: int) -> str:
+            return (issue + timedelta(minutes=FRAME_INTERVAL_MIN * offset)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        return {"past": [timestamp(i) for i in range(1 - PAST_FRAMES, 1)],
+                "nowcast": [timestamp(i) for i in range(1, NOWCAST_FRAMES + 1)]}
 
     def _wms_url(self, layer: str, style: str, timestamp: str) -> str:
         from urllib.parse import quote
         ts = quote(timestamp, safe="")
         return (
-            f"https://maps.dwd.de/geoserver/dwd/ows?service=WMS&version={DWD_WMS_VERSION}"
+            f"{DWD_WMS_BASE}?service=WMS&version={DWD_WMS_VERSION}"
             f"&request=GetMap&layers={layer}&styles={style}"
             f"&bbox={RADAR_BBOX_MERCATOR}&width={RADAR_IMG_WIDTH}&height={RADAR_IMG_HEIGHT}"
             f"&format=image/png&srs=EPSG:3857&time={ts}&transparent=true"
         )
 
-    def _frame_path(self, layer: str, timestamp: str) -> Path:
-        return self._cache_dir / layer / safe_frame_filename(timestamp)
-
-    def _frame_url(self, layer: str, timestamp: str) -> str:
-        return f"{self._url_prefix}/{layer}/{safe_frame_filename(timestamp)}"
-
-    async def _download_frame(
-        self, layer: str, style: str, timestamp: str, sem: asyncio.Semaphore
-    ) -> tuple[str, str, bool, str | None]:
-        path = self._frame_path(layer, timestamp)
-        if path.is_file():
-            return (layer, timestamp, True, None)
-        url = self._wms_url(layer, style, timestamp)
+    async def _download_frame(self, timestamp: str, path: Path) -> str | None:
+        url = self._wms_url(DWD_WMS_RADAR_LAYER, DWD_WMS_RADAR_STYLE, timestamp)
         try:
-            async with sem:
-                async with asyncio.timeout(30):
-                    async with self._session.get(url) as resp:
-                        if resp.status != 200:
-                            return (layer, timestamp, False, f"HTTP {resp.status}")
-                        data = await resp.read()
-            if len(data) < 8 or data[:8] != b"\x89PNG\r\n\x1a\n":
-                snippet = data[:200].decode("utf-8", errors="replace")
-                return (layer, timestamp, False, f"non-PNG: {snippet[:120]}")
-            await asyncio.to_thread(self._write_frame, path, data)
-            return (layer, timestamp, True, None)
-        except TimeoutError:
-            return (layer, timestamp, False, "timeout after 30s")
-        except Exception as exc:
-            return (layer, timestamp, False, f"{type(exc).__name__}: {exc}")
+            async with self._frame_limit:
+                async with asyncio.timeout(30), self._session.get(url) as resp:
+                    if resp.status != 200:
+                        return f"HTTP {resp.status}"
+                    data = await resp.read()
+                if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+                    return "WMS did not return a PNG"
+                await self.hass.async_add_executor_job(self._write_frame, path, data)
+        except (TimeoutError, aiohttp.ClientError, OSError, ValueError) as exc:
+            return f"{type(exc).__name__}: {exc}"
+        return None
 
     @staticmethod
     def _write_frame(path: Path, data: bytes) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_bytes(data)
-        os.replace(tmp, path)
-        RadarDataCoordinator._neutralize_png_inplace(path)
+        with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as tmp:
+            temp_path = Path(tmp.name)
+        try:
+            temp_path.write_bytes(data)
+            RadarDataCoordinator._neutralize_png_inplace(temp_path)
+            os.replace(temp_path, path)
+        finally:
+            temp_path.unlink(missing_ok=True)
 
     @staticmethod
     def _neutralize_png_inplace(path: Path) -> None:
-        """Flip R==G==B pixels (DWD "no data" grey / "no rain" white) to alpha=0.
+        """Make neutral DWD pixels transparent before publishing a frame."""
+        from PIL import Image, ImageChops
 
-        Numpy vectorized: ~50 MB / 0.05 s per 1200x900 frame (the previous
-        getdata() loop was ~220 MB / 5 s — a major memory spike with 4
-        concurrent frame jobs).
-        """
+        with Image.open(path) as source:
+            if source.size != (RADAR_IMG_WIDTH, RADAR_IMG_HEIGHT):
+                raise ValueError(f"Unexpected WMS image size: {source.size}")
+            image = source.convert("RGBA")
         try:
-            from PIL import Image
+            import numpy as np
         except ImportError:
-            return
-        try:
-            img = Image.open(path)
-            if img.mode != "RGBA":
-                img = img.convert("RGBA")
-            NEUTRAL_TOL = 4
-            try:
-                import numpy as np
-
-                arr = np.array(img)  # writable RGBA copy (~4.3 MB)
-                r = arr[..., 0].astype(np.int16)
-                g = arr[..., 1].astype(np.int16)
-                b = arr[..., 2].astype(np.int16)
-                neutral = (
-                    (np.abs(r - g) <= NEUTRAL_TOL)
-                    & (np.abs(g - b) <= NEUTRAL_TOL)
-                    & (np.abs(r - b) <= NEUTRAL_TOL)
-                )
-                arr[..., 3] = np.where(neutral, 0, 255)
-                Image.fromarray(arr, "RGBA").save(path, "PNG", optimize=True)
-            except ImportError:
-                # numpy unavailable — fall back to the per-pixel loop.
-                data_list = list(img.getdata())
-                new_data = []
-                for r, g, b, _a in data_list:
-                    if (
-                        abs(r - g) <= NEUTRAL_TOL
-                        and abs(g - b) <= NEUTRAL_TOL
-                        and abs(r - b) <= NEUTRAL_TOL
-                    ):
-                        new_data.append((r, g, b, 0))
-                    else:
-                        new_data.append((r, g, b, 255))
-                img.putdata(new_data)
-                img.save(path, "PNG", optimize=True)
-        except Exception as exc:
-            _LOGGER.debug("PIL neutralize failed for %s: %s", path, exc)
+            # Pillow's channel operations also run in C, without Python pixel lists.
+            red, green, blue, alpha = image.split()
+            spread = ImageChops.subtract(ImageChops.lighter(ImageChops.lighter(red, green), blue),
+                                         ImageChops.darker(ImageChops.darker(red, green), blue))
+            image.putalpha(ImageChops.darker(alpha, spread.point(lambda n: 0 if n <= 4 else 255)))
+        else:
+            arr = np.array(image)
+            rgb = arr[:, :, :3]
+            arr[:, :, 3][np.ptp(rgb, axis=2) <= 4] = 0
+            image = Image.fromarray(arr)
+        image.save(path, "PNG")
 
     async def _prefetch_frames(self, frames: dict[str, list[str]]) -> dict[str, list[dict]]:
-        sem = asyncio.Semaphore(4)
-        tasks = []
-        for ts in frames.get("past", []):
-            tasks.append(
-                self._download_frame(DWD_WMS_RADAR_LAYER, DWD_WMS_RADAR_STYLE, ts, sem)
-            )
-        for ts in frames.get("nowcast", []):
-            tasks.append(
-                self._download_frame(DWD_WMS_RADAR_LAYER, DWD_WMS_RADAR_STYLE, ts, sem)
-            )
-        results = await asyncio.gather(*tasks, return_exceptions=True)
+        directory = self._cache_dir / DWD_WMS_RADAR_LAYER
+        def cached_names() -> set[str]:
+            return set(os.listdir(directory)) if directory.is_dir() else set()
 
-        failure_counts: dict[str, int] = {}
-        first_error: str | None = None
-        for r in results:
-            if isinstance(r, BaseException):
-                if first_error is None:
-                    first_error = f"{type(r).__name__}: {r}"
-                failure_counts["exception"] = failure_counts.get("exception", 0) + 1
-                continue
-            _, _, ok, err = r
-            if not ok and err:
-                failure_counts[err] = failure_counts.get(err, 0) + 1
-                if first_error is None:
-                    first_error = err
+        cached = await self.hass.async_add_executor_job(cached_names)
+        # Including the cache format in each name invalidates legacy PNGs once;
+        # unversioned frames have unknown provenance and age out normally.
+        issue = frames["past"][-1].replace(":", "-")
+        async def frame(kind: str, ts: str) -> tuple[str, dict | None, str | None]:
+            revision = "obs" if kind == "past" else issue
+            name = f"{safe_frame_filename(ts)[:-4]}_v2_{revision}.png"
+            if name not in cached:
+                error = await self._download_frame(ts, directory / name)
+                if error:
+                    return kind, None, error
+            return kind, {"ts": ts, "url": f"{self._url_prefix}/{DWD_WMS_RADAR_LAYER}/{name}"}, None
 
-        result: dict[str, list[dict]] = {}
-        for kind in ("past", "nowcast"):
-            entries = []
-            for ts in frames.get(kind, []):
-                path = self._frame_path(DWD_WMS_RADAR_LAYER, ts)
-                if path.is_file():
-                    entries.append(
-                        {"ts": ts, "url": self._frame_url(DWD_WMS_RADAR_LAYER, ts)}
-                    )
-            result[kind] = entries
-
-        total_requested = sum(len(frames.get(k, [])) for k in ("past", "nowcast"))
-        total_ok = sum(len(result.get(k, [])) for k in ("past", "nowcast"))
-        if total_requested > 0 and total_ok == 0:
-            self._last_frame_error = first_error or "all frame fetches failed"
-            _LOGGER.warning(
-                "Rainradar: 0/%d frames fetched. First error: %s",
-                total_requested, first_error,
-            )
-        elif total_ok < total_requested:
-            self._last_frame_error = (
-                f"{total_requested - total_ok}/{total_requested} frames failed; first: {first_error}"
-            )
-        else:
-            self._last_frame_error = None
-
+        entries = await asyncio.gather(*(frame(kind, ts) for kind, times in frames.items() for ts in times))
+        result: dict[str, list[dict]] = {"past": [], "nowcast": []}
+        errors = []
+        for kind, entry, error in entries:
+            if entry:
+                result[kind].append(entry)
+            elif error:
+                errors.append(error)
+        if any(result.values()):
+            self._last_fetch["radar"] = _frame_timestamp(frames["past"][-1])
+        self._last_frame_error = f"{len(errors)}/{len(entries)} frames failed: {errors[0]}" if errors else None
         return result
+
+    async def _fetch_radar_frames(self) -> dict[str, list[dict]]:
+        try:
+            frames = await self._generate_radar_timestamps()
+            return await self._prefetch_frames(frames)
+        except (TimeoutError, aiohttp.ClientError, OSError, ValueError, ET.ParseError) as exc:
+            self._last_frame_error = str(exc) or type(exc).__name__
+            return {"past": [], "nowcast": []}
 
     async def _evict_old_frames(self) -> None:
         await asyncio.to_thread(self._evict_old_frames_sync)
@@ -439,7 +416,7 @@ class RadarDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 file_dt = None
                 for fmt in ("%Y-%m-%dT%H-%M-%SZ", "%Y-%m-%dT%H-%M-%S", "%Y-%m-%d"):
                     try:
-                        file_dt = datetime.strptime(f.stem, fmt).replace(tzinfo=UTC)
+                        file_dt = datetime.strptime(f.stem.partition("_v2_")[0], fmt).replace(tzinfo=UTC)
                         break
                     except ValueError:
                         continue
@@ -450,30 +427,6 @@ class RadarDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         f.unlink()
                     except OSError:
                         pass
-
-    async def _reprocess_cache_once(self) -> None:
-        if self._cache_reprocessed or not self._pil_available:
-            self._cache_reprocessed = True
-            return
-        self._cache_reprocessed = True
-        await asyncio.to_thread(self._reprocess_cache_sync)
-
-    def _reprocess_cache_sync(self) -> None:
-        if not self._cache_dir.exists():
-            return
-        count = 0
-        try:
-            for layer_dir in self._cache_dir.iterdir():
-                if not layer_dir.is_dir():
-                    continue
-                for f in layer_dir.iterdir():
-                    if f.is_file() and f.name.endswith(".png"):
-                        RadarDataCoordinator._neutralize_png_inplace(f)
-                        count += 1
-        except OSError:
-            return
-        if count:
-            _LOGGER.info("Rainradar: reprocessed %d cached frames", count)
 
     @staticmethod
     def _interpolate_hourly_to_4h(
@@ -522,7 +475,7 @@ class RadarDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
         return result
 
-    def _weather_hourly_by_location(self) -> dict[str, list[dict]]:
+    def _weather_hourly_by_location(self, locations: list[LocationSpec]) -> dict[str, list[dict]]:
         """Return the fast coordinator's hourly forecast series per location.
 
         The weather coordinator already fetches Open-Meteo hourly data for
@@ -531,20 +484,21 @@ class RadarDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """
         runtime = getattr(self.entry, "runtime_data", None)
         weather_coord = getattr(runtime, "weather_coordinator", None) if runtime else None
-        if weather_coord is None or not getattr(weather_coord, "data", None):
+        if weather_coord is None or not weather_coord.last_update_success or not weather_coord.data:
             return {}
         out: dict[str, list[dict]] = {}
-        for loc_key, loc_data in (weather_coord.data.get("locations") or {}).items():
-            hourly = loc_data.get("forecast_hourly") or []
-            if hourly:
-                out[loc_key] = hourly
+        weather_locations = weather_coord.data.get("locations", {})
+        for loc in locations:
+            data = weather_locations.get(loc.loc_key, {})
+            if (data.get("latitude"), data.get("longitude")) != (loc.latitude, loc.longitude):
+                continue
+            if not data.get("stale") and (hourly := data.get("forecast_hourly")):
+                out[loc.loc_key] = hourly
         return out
 
     async def _async_update_data(self) -> dict[str, Any]:
         old_data = self.data or {}
         try:
-            await self._reprocess_cache_once()
-
             location_specs = resolve_location_specs(self.hass, self.entry)
             if not self._mosmix_hydrated:
                 await self._hydrate_mosmix()
@@ -558,76 +512,7 @@ class RadarDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             prev_locations = old_data.get("locations") or {}
             now_ts = datetime.now(UTC).timestamp()
 
-            frame_ts = await self._generate_radar_timestamps()
-            frame_task = asyncio.create_task(self._prefetch_frames(frame_ts))
-
-            async def _try_mosmix():
-                if not enable_forecast or not location_specs:
-                    return None
-
-                # Collect candidate MOSMIX stations for all locations, then
-                # fetch them in ONE batched streaming request per hour.
-                wanted_by_location: dict[str, list[str]] = {}
-                mosmix_ids = get_mosmix_station_ids()
-                if not mosmix_ids:
-                    # Cache cold: warm it with the nearest station of each
-                    # location, then re-filter against the parsed index.
-                    if not self._stations:
-                        return None
-                    warm = {
-                        nearest[0][0].station_id
-                        for loc in location_specs
-                        if (
-                            nearest := find_nearest_stations(
-                                loc.latitude, loc.longitude, self._stations, n=1
-                            )
-                        )
-                    }
-                    if warm:
-                        await fetch_mosmix_forecasts(self._session, warm)
-                    mosmix_ids = get_mosmix_station_ids()
-
-                if mosmix_ids:
-                    for loc in location_specs:
-                        candidates = [
-                            s.station_id
-                            for s, _d in find_nearest_stations(
-                                loc.latitude, loc.longitude, self._stations, n=20
-                            )
-                            if s.station_id in mosmix_ids
-                        ][:3]
-                        if candidates:
-                            wanted_by_location[loc.loc_key] = candidates
-
-                all_ids = {sid for ids in wanted_by_location.values() for sid in ids}
-                if not all_ids:
-                    return None
-                forecasts = await fetch_mosmix_forecasts(self._session, all_ids)
-
-                mosmix_result: dict[str, list[dict]] = {}
-                for loc_key, ids in wanted_by_location.items():
-                    for sid in ids:
-                        forecast = forecasts.get(sid)
-                        if forecast:
-                            mosmix_result[loc_key] = [
-                                fc for fc in forecast if fc.get("ts", 0) >= now_ts
-                            ]
-                            break
-                if mosmix_result:
-                    self._cached_mosmix = mosmix_result
-                    self._mark_fetched("mosmix")
-                    await self._persist_mosmix(mosmix_result)
-                return mosmix_result or None
-
-            warnings_due = enable_warnings and self._fetch_due(
-                "warnings", WARNINGS_SCAN_INTERVAL
-            )
-            air_quality_due = enable_air_quality and self._fetch_due(
-                "air_quality", AIR_QUALITY_SCAN_INTERVAL
-            )
-            mosmix_due = enable_forecast and self._fetch_due(
-                "mosmix", FORECAST_SCAN_INTERVAL
-            )
+            warnings_due = enable_warnings and self._fetch_due("warnings", WARNINGS_SCAN_INTERVAL)
 
             async def _try_warnings():
                 if not warnings_due:
@@ -637,7 +522,9 @@ class RadarDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 except Exception as exc:
                     _LOGGER.debug("DWD warnings fetch failed: %s", exc)
                     return None
-                self._mark_fetched("warnings")
+                if isinstance(warnings, list):
+                    self._mark_fetched("warnings")
+                    self._warnings = warnings
                 return warnings
 
             async def _fetch_aq(loc):
@@ -649,105 +536,96 @@ class RadarDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     _LOGGER.debug("Air quality fetch failed for %s: %s", loc.name, exc)
                     return loc.loc_key, None
 
+            def _same_position(loc: LocationSpec) -> bool:
+                prev = prev_locations.get(loc.loc_key, {})
+                return [loc.latitude, loc.longitude] == prev.get("position")
+
             async def _try_air_quality():
-                if not air_quality_due or not location_specs:
+                if not enable_air_quality:
                     return {}
                 results = await asyncio.gather(
-                    *(_fetch_aq(loc) for loc in location_specs)
+                    *(_fetch_aq(loc) for loc in location_specs
+                      if not _same_position(loc) or now_ts - prev_locations[loc.loc_key].get("aq_updated_at", 0) >= AIR_QUALITY_SCAN_INTERVAL)
                 )
                 fresh = {key: value for key, value in results if value}
                 if fresh:
                     self._mark_fetched("air_quality")
                 return fresh
 
-            mosmix_task = (
-                asyncio.create_task(_try_mosmix()) if mosmix_due else None
+            frame_urls, warnings_res, aq_by_location, mosmix_fresh, _ = await asyncio.gather(
+                self._fetch_radar_frames(), _try_warnings(), _try_air_quality(),
+                self._refresh_mosmix(location_specs, now_ts),
+                self._evict_old_frames(),
             )
-
-            await self._evict_old_frames()
-            frame_urls = await frame_task
-            warnings_res, aq_by_location = await asyncio.gather(
-                _try_warnings(), _try_air_quality()
-            )
-            if mosmix_task is not None:
-                mosmix_by_location = await mosmix_task
-                if not mosmix_by_location:
-                    # Fetch failed — keep the persisted/last-good forecast.
-                    mosmix_by_location = self._cached_mosmix
+            if enable_warnings and not warnings_due:
+                current_warnings = self._warnings
             else:
-                # Not due: reuse the persisted or previous result unchanged.
-                mosmix_by_location = self._cached_mosmix or old_data.get(
-                    "mosmix_by_location"
-                )
-
+                current_warnings = warnings_res
             result: dict[str, Any] = {
                 "radar_frames": frame_urls,
                 "frame_error": self._last_frame_error,
+                "source_updates": dict(self._last_fetch),
             }
-            if mosmix_by_location:
-                result["mosmix_by_location"] = mosmix_by_location
+            if enable_forecast:
+                current_hour = now_ts - now_ts % 3600
+                result["mosmix_by_location"] = {
+                    loc.loc_key: [fc for fc in self._cached_mosmix[loc.loc_key] if fc["ts"] >= current_hour]
+                    for loc in location_specs if loc.loc_key in self._cached_mosmix
+                    and self._mosmix_positions.get(loc.loc_key) == [loc.latitude, loc.longitude]
+                }
 
-            weather_hourly = self._weather_hourly_by_location() if enable_forecast else {}
+            weather_hourly = self._weather_hourly_by_location(location_specs) if enable_forecast else {}
 
             # One PNG decode per nowcast frame, sampled at every location.
             nowcast_frames = (frame_urls or {}).get("nowcast") or []
             sampled: dict[str, list[tuple[str, tuple[int, int, int, int] | None]]] = {}
-            if self._pil_available and nowcast_frames and location_specs:
+            if nowcast_frames and location_specs:
                 points = {
                     loc.loc_key: latlon_to_radar_pixel(loc.latitude, loc.longitude)
                     for loc in location_specs
+                    if GERMANY_BBOX_LONLAT[0] <= loc.longitude <= GERMANY_BBOX_LONLAT[2]
+                    and GERMANY_BBOX_LONLAT[1] <= loc.latitude <= GERMANY_BBOX_LONLAT[3]
                 }
                 frame_paths = [
                     (
                         frame.get("ts", ""),
-                        self._frame_path(DWD_WMS_RADAR_LAYER, frame.get("ts", "")),
+                        self._cache_dir / DWD_WMS_RADAR_LAYER / frame["url"].rsplit("/", 1)[-1],
                     )
                     for frame in nowcast_frames
                 ]
-                sampled = await asyncio.to_thread(_sample_frames, frame_paths, points)
+                if points:
+                    sampled = await asyncio.to_thread(_sample_frames, frame_paths, points)
 
             radar_locations: dict[str, dict] = {}
             for loc in location_specs:
-                loc_data: dict[str, Any] = {}
-                prev = prev_locations.get(loc.loc_key, {})
-
-                # Air quality — per location, fresh value or previous cycle.
+                loc_data: dict[str, Any] = {"position": [loc.latitude, loc.longitude]}
+                prev = prev_locations.get(loc.loc_key, {}) if _same_position(loc) else {}
                 if enable_air_quality:
-                    fresh_aq = aq_by_location.get(loc.loc_key) or {}
-                    for aq_key in AIR_QUALITY_FIELDS:
-                        value = fresh_aq.get(aq_key)
-                        if value is None:
-                            value = prev.get(aq_key)
-                        if value is not None:
-                            loc_data[aq_key] = value
+                    if fresh := aq_by_location.get(loc.loc_key):
+                        loc_data.update(fresh)
+                        loc_data["aq_updated_at"] = now_ts
+                    elif now_ts - prev.get("aq_updated_at", 0) < AIR_QUALITY_SCAN_INTERVAL:
+                        loc_data.update({key: prev[key] for key in (*AIR_QUALITY_FIELDS, "aq_updated_at") if key in prev})
 
-                # Warnings by point-in-polygon, reused when not due.
-                if not enable_warnings:
-                    loc_data["warning_level"] = 0
-                    loc_data["warning_count"] = 0
-                elif isinstance(warnings_res, list):
-                    matching = resolve_warnings_for_coordinates(
-                        warnings_res, loc.latitude, loc.longitude
-                    )
+                if isinstance(current_warnings, list):
+                    matching = resolve_warnings_for_coordinates(current_warnings, loc.latitude, loc.longitude)
                     loc_data["warning_level"] = warning_level_from_warnings(matching)
                     headline = warning_headline_from_warnings(matching)
                     if headline:
                         loc_data["warning_headline"] = headline
                     loc_data["warning_count"] = len(matching)
-                else:
-                    for key in ("warning_level", "warning_headline", "warning_count"):
-                        if prev.get(key) is not None:
-                            loc_data[key] = prev[key]
 
                 # Rain slots + rain_2h_total from the shared frame samples.
                 pixels = sampled.get(loc.loc_key)
-                if pixels is not None:
-                    slots, total = _slots_from_pixels(pixels)
+                estimate = _slots_from_pixels(pixels) if pixels and len(pixels) == NOWCAST_FRAMES else None
+                if estimate is not None:
+                    slots, total = estimate
                     loc_data["rain_slots"] = slots
                     loc_data["rain_2h_total"] = total
                 else:
-                    loc_data["rain_slots"] = prev.get("rain_slots", [])
-                    loc_data["rain_2h_total"] = prev.get("rain_2h_total", 0)
+                    # An incomplete new horizon cannot establish a two-hour total.
+                    loc_data["rain_slots"] = None
+                    loc_data["rain_2h_total"] = None
 
                 # 4 h temperature forecast from the fast coordinator's hourly
                 # data — no second Open-Meteo request, all locations covered.
@@ -761,28 +639,25 @@ class RadarDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     forecast = self._interpolate_hourly_to_4h(temps, now_ts)
                     if forecast:
                         loc_data[ATTR_TEMPERATURE_FORECAST] = forecast
-                elif prev.get(ATTR_TEMPERATURE_FORECAST):
-                    loc_data[ATTR_TEMPERATURE_FORECAST] = prev[
-                        ATTR_TEMPERATURE_FORECAST
-                    ]
 
-                loc_data.setdefault("warning_level", 0)
-                loc_data.setdefault("warning_count", 0)
                 radar_locations[loc.loc_key] = loc_data
 
+            # A WMS outage must not hide warnings or air quality still within
+            # their own refresh intervals. Keep the sources' actual timestamps.
+            if self._last_frame_error and not any(frame_urls.values()) and current_warnings is None:
+                aq_current = any("aq_updated_at" in loc for loc in radar_locations.values())
+                mosmix_current = any(result.get("mosmix_by_location", {}).values()) and (
+                    mosmix_fresh or now_ts < next_mosmix_check(self._last_fetch["mosmix"], self._mosmix_checked_at)
+                )
+                if not aq_current and not mosmix_current:
+                    raise UpdateFailed(f"No fresh radar data: {self._last_frame_error}")
+
             result["locations"] = radar_locations
-            result["last_update"] = datetime.now(UTC).isoformat()
+            result["last_update"] = (
+                datetime.fromtimestamp(max(self._last_fetch.values()), UTC).isoformat() if self._last_fetch else None
+            )
             return result
-        except asyncio.CancelledError:
+        except UpdateFailed:
             raise
         except Exception as exc:
-            self._health_state = False
-            now_ts = datetime.now(UTC).timestamp()
-            if now_ts - self._last_warning_ts > 900:
-                _LOGGER.warning("Radar data update failed: %s", exc)
-                self._last_warning_ts = now_ts
-            if old_data is not None:
-                return old_data
             raise UpdateFailed(f"Radar data update failed: {exc}") from exc
-        else:
-            self._health_state = True

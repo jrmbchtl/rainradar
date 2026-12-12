@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 import logging
 
 import aiohttp
+from homeassistant.util import dt as dt_util
 
 from .const import OPEN_METEO_AIR_QUALITY_BASE, OPEN_METEO_BASE
 
@@ -16,18 +17,13 @@ async def fetch_openmeteo_weather(
     lat: float,
     lon: float,
 ) -> dict | None:
-    """Fetch current, hourly (48h) and daily weather from Open-Meteo.
-
-    Returns dict with 'current' and 'hourly' keys.
-    'current' contains temperature, humidity, wind, pressure, etc.
-    'hourly' is a list of hourly forecast dicts (48 entries).
-    """
+    """Fetch current readings, 168 hourly samples and 14 local forecast days."""
     try:
         current_params = (
             "temperature_2m,relative_humidity_2m,apparent_temperature,"
             "precipitation,rain,snowfall,weather_code,cloud_cover,"
             "pressure_msl,wind_speed_10m,wind_direction_10m,"
-            "wind_gusts_10m,visibility,dew_point_2m,ozone,uv_index"
+            "wind_gusts_10m,visibility,dew_point_2m,uv_index"
         )
         hourly_params = (
             "temperature_2m,precipitation_probability,precipitation,"
@@ -47,7 +43,7 @@ async def fetch_openmeteo_weather(
             f"&current={current_params}"
             f"&hourly={hourly_params}"
             f"&daily={daily_params}"
-            f"&timezone=auto&forecast_hours=168&forecast_days=14"
+            "&timezone=auto&timeformat=unixtime&wind_speed_unit=kmh&forecast_hours=168&forecast_days=14"
         )
 
         async with asyncio.timeout(15):
@@ -58,7 +54,10 @@ async def fetch_openmeteo_weather(
                 data = await resp.json()
 
         result: dict = {}
-        current = data.get("current", {})
+        current = data.get("current") or {}
+        current_time = current.get("time")
+        if current_time is not None and abs(datetime.now(UTC).timestamp() - current_time) > 2 * 3600:
+            current = {}  # Forecasts can still be valid when the current reading is stale.
         hourly = data.get("hourly", {})
         daily = data.get("daily", {})
 
@@ -67,9 +66,6 @@ async def fetch_openmeteo_weather(
             "temperature_2m": "temperature",
             "relative_humidity_2m": "humidity",
             "apparent_temperature": "apparent_temperature",
-            "precipitation": "precipitation",
-            "rain": "rain_rate",
-            "snowfall": "snow_rate",
             "weather_code": "weather_code_om",
             "cloud_cover": "cloud_cover",
             "pressure_msl": "pressure",
@@ -78,36 +74,31 @@ async def fetch_openmeteo_weather(
             "wind_gusts_10m": "wind_gust",
             "visibility": "visibility",
             "dew_point_2m": "dew_point",
-            "ozone": "ozone",
+            "uv_index": "uv_index",
         }
         for src_key, dst_key in current_fields.items():
             val = current.get(src_key)
             if val is not None:
                 result[dst_key] = round(float(val), 1)
 
-        if "wind_speed" in result:
-            result["wind_speed"] = round(result["wind_speed"] * 3.6, 1)
-        if "wind_gust" in result:
-            result["wind_gust"] = round(result["wind_gust"] * 3.6, 1)
+        # Current precipitation is an amount over the provider's interval;
+        # Rainradar exposes an hourly rate (snowfall arrives in cm).
+        interval = current.get("interval")
+        if interval and interval > 0:
+            for src, dest, scale in (("precipitation", "precipitation", 1),
+                                     ("rain", "rain_rate", 1), ("snowfall", "snow_rate", 10)):
+                if current.get(src) is not None:
+                    result[dest] = round(current[src] * scale * 3600 / interval, 1)
         if "visibility" in result:
             result["visibility"] = round(result["visibility"] / 1000, 1)
-
-        # UV current
-        uv_now = current.get("uv_index")
-        if uv_now is not None:
-            result["uv_index"] = round(float(uv_now), 1)
 
         # UV max (daily)
         uv_max_list = daily.get("uv_index_max")
         dates = daily.get("time", [])
-        today_str = datetime.now(UTC).strftime("%Y-%m-%d")
-        if uv_max_list and dates:
-            for i, d in enumerate(dates):
-                if d == today_str and i < len(uv_max_list):
-                    val = uv_max_list[i]
-                    if val is not None:
-                        result["uv_index_max"] = round(float(val), 1)
-                    break
+        zone = await dt_util.async_get_time_zone(data.get("timezone", "Europe/Berlin")) or UTC
+        if (uv_max_list and dates and uv_max_list[0] is not None
+                and datetime.fromtimestamp(dates[0], zone).date() == datetime.now(zone).date()):
+            result["uv_index_max"] = round(float(uv_max_list[0]), 1)
 
         # Hourly forecast
         hourly_times = hourly.get("time", [])
@@ -123,41 +114,34 @@ async def fetch_openmeteo_weather(
                 "uv_index": "uv_index",
                 "sunshine_duration": "sunshine_duration",
                 "shortwave_radiation": "solar_radiation",
-                "weather_code": "weather_code",
+                "weather_code": "weather_code_om",
                 "visibility": "visibility",
                 "wind_speed_10m": "wind_speed",
                 "wind_direction_10m": "wind_direction",
                 "cloud_cover": "cloud_cover",
             }
-            for i, t_str in enumerate(hourly_times):
+            for i, timestamp in enumerate(hourly_times):
                 if i >= 168:
                     break
-                entry: dict = {}
-                try:
-                    dt = datetime.fromisoformat(t_str)
-                    if dt.tzinfo is None:
-                        dt = dt.replace(tzinfo=UTC)
-                    else:
-                        dt = dt.astimezone(UTC)
-                    entry["ts"] = dt.timestamp()
-                except (ValueError, TypeError):
+                if not isinstance(timestamp, (int, float)):
                     continue
+                entry = {"ts": timestamp}
                 for src_key, dst_key in hourly_fields.items():
                     arr = hourly.get(src_key)
                     if arr and i < len(arr):
                         val = arr[i]
                         if val is not None:
-                            entry[dst_key] = round(float(val), 1)
+                            entry[dst_key] = float(val)
                 if "sunshine_duration" in entry:
                     entry["sunshine_duration"] = round(entry["sunshine_duration"] / 3600, 2)
                 if "visibility" in entry:
                     entry["visibility"] = round(entry["visibility"] / 1000, 1)
                 if "snow_depth" in entry:
                     entry["snow_depth"] = round(entry["snow_depth"] * 100, 1)  # m → cm
-                if "wind_speed" in entry:
-                    entry["wind_speed"] = round(entry["wind_speed"] * 3.6, 1)
-                hourly_result.append(entry)
-            result["hourly"] = hourly_result
+                if len(entry) > 1:
+                    hourly_result.append(entry)
+            if hourly_result:
+                result["hourly"] = hourly_result
 
         # Daily forecast (14 days)
         daily_times = daily.get("time", [])
@@ -171,34 +155,31 @@ async def fetch_openmeteo_weather(
                 "precipitation_probability_max": "precip_probability",
                 "wind_speed_10m_max": "wind_speed",
                 "wind_direction_10m_dominant": "wind_direction",
-                "weather_code": "weather_code",
+                "weather_code": "weather_code_om",
                 "uv_index_max": "uv_index",
             }
-            for i, t_str in enumerate(daily_times):
+            for i, timestamp in enumerate(daily_times):
                 if i >= 14:
                     break
-                entry: dict = {}
-                try:
-                    dt = datetime.fromisoformat(t_str).replace(tzinfo=UTC)
-                    entry["ts"] = dt.timestamp()
-                except (ValueError, TypeError):
+                if not isinstance(timestamp, (int, float)):
                     continue
+                entry = {"ts": timestamp}
                 for src_key, dst_key in daily_fields.items():
                     arr = daily.get(src_key)
                     if arr and i < len(arr):
                         val = arr[i]
                         if val is not None:
                             entry[dst_key] = round(float(val), 1)
-                if "uv_index" in entry:
-                    uv = entry["uv_index"]
-                    if uv is not None:
-                        entry["uv_index"] = round(uv, 1)
-                if entry:
+                if len(entry) > 1:
                     daily_forecast.append(entry)
             if daily_forecast:
                 result["forecast_daily"] = daily_forecast
 
-        return result if result else None
+        if result:
+            result["timezone"] = str(zone)
+            if current.get("time") is not None:
+                result["current_time"] = current["time"]
+        return result or None
 
     except TimeoutError:
         _LOGGER.debug("Open-Meteo fetch timeout")
@@ -206,6 +187,34 @@ async def fetch_openmeteo_weather(
     except Exception as exc:
         _LOGGER.debug("Open-Meteo fetch error: %s", exc)
         return None
+
+
+def uv_at_time(series: list[dict], zone) -> dict:
+    """Select current UV and local-day highs from a fresh or cached series."""
+    result: dict = {"uv_hourly": series, "timezone": str(zone)}
+
+    now_ts = datetime.now(UTC).timestamp()
+    best = min(series, key=lambda e: abs(e["ts"] - now_ts))
+    if abs(best["ts"] - now_ts) <= 3 * 3600:
+        if "uv_index" in best:
+            result["uv_index"] = best["uv_index"]
+        if "uv_index_clear_sky" in best:
+            result["uv_index_clear_sky"] = best["uv_index_clear_sky"]
+
+    local_date = datetime.now(zone).date()
+    today = [e for e in series if datetime.fromtimestamp(e["ts"], zone).date() == local_date]
+    uv_today = [e["uv_index"] for e in today if e.get("uv_index") is not None]
+    clear_today = [
+        e["uv_index_clear_sky"]
+        for e in today
+        if e.get("uv_index_clear_sky") is not None
+    ]
+    if uv_today:
+        result["uv_index_max"] = round(max(uv_today), 1)
+    if clear_today:
+        result["uv_index_clear_sky_max"] = round(max(clear_today), 1)
+
+    return result
 
 
 async def fetch_openmeteo_uv(
@@ -227,7 +236,7 @@ async def fetch_openmeteo_uv(
         url = (
             f"{OPEN_METEO_AIR_QUALITY_BASE}?latitude={lat}&longitude={lon}"
             f"&hourly=uv_index,uv_index_clear_sky"
-            f"&timezone=UTC&forecast_days=5"
+            "&timezone=auto&timeformat=unixtime&forecast_days=5"
         )
         async with asyncio.timeout(15):
             async with session.get(url) as resp:
@@ -242,18 +251,14 @@ async def fetch_openmeteo_uv(
         clear_values = hourly.get("uv_index_clear_sky") or []
 
         series: list[dict] = []
-        for i, t_str in enumerate(times):
+        for i, timestamp in enumerate(times):
             uv = uv_values[i] if i < len(uv_values) else None
             clear = clear_values[i] if i < len(clear_values) else None
             if uv is None and clear is None:
                 continue
-            try:
-                dt = datetime.fromisoformat(t_str)
-            except (ValueError, TypeError):
+            if not isinstance(timestamp, (int, float)):
                 continue
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=UTC)
-            entry: dict = {"ts": dt.timestamp()}
+            entry: dict = {"ts": timestamp}
             if uv is not None:
                 entry["uv_index"] = round(float(uv), 1)
             if clear is not None:
@@ -263,33 +268,8 @@ async def fetch_openmeteo_uv(
         if not series:
             return None
 
-        result: dict = {"uv_hourly": series}
-
-        now_ts = datetime.now(UTC).timestamp()
-        best = min(series, key=lambda e: abs(e["ts"] - now_ts))
-        if abs(best["ts"] - now_ts) <= 3 * 3600:
-            if "uv_index" in best:
-                result["uv_index"] = best["uv_index"]
-            if "uv_index_clear_sky" in best:
-                result["uv_index_clear_sky"] = best["uv_index_clear_sky"]
-
-        today0 = datetime.now(UTC).replace(
-            hour=0, minute=0, second=0, microsecond=0
-        ).timestamp()
-        tomorrow0 = today0 + 86400
-        today = [e for e in series if today0 <= e["ts"] < tomorrow0]
-        uv_today = [e["uv_index"] for e in today if e.get("uv_index") is not None]
-        clear_today = [
-            e["uv_index_clear_sky"]
-            for e in today
-            if e.get("uv_index_clear_sky") is not None
-        ]
-        if uv_today:
-            result["uv_index_max"] = round(max(uv_today), 1)
-        if clear_today:
-            result["uv_index_clear_sky_max"] = round(max(clear_today), 1)
-
-        return result
+        zone = await dt_util.async_get_time_zone(data.get("timezone", "Europe/Berlin")) or UTC
+        return uv_at_time(series, zone)
 
     except TimeoutError:
         _LOGGER.debug("Open-Meteo UV fetch timeout")
@@ -312,7 +292,7 @@ async def fetch_openmeteo_air_quality(
     try:
         url = (
             f"{OPEN_METEO_AIR_QUALITY_BASE}?latitude={lat}&longitude={lon}"
-            f"&current=european_aqi,us_aqi,pm2_5,pm10,nitrogen_dioxide"
+            f"&current=european_aqi,us_aqi,pm2_5,pm10,nitrogen_dioxide,ozone"
         )
         async with asyncio.timeout(15):
             async with session.get(url) as resp:
@@ -332,6 +312,7 @@ async def fetch_openmeteo_air_quality(
             "pm2_5": "pm2_5",
             "pm10": "pm10",
             "nitrogen_dioxide": "nitrogen_dioxide",
+            "ozone": "ozone",
         }
         for src_key, dst_key in field_map.items():
             val = current.get(src_key)

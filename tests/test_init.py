@@ -13,7 +13,8 @@ from unittest.mock import AsyncMock, patch
 
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+import pytest
+from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.rainradar.const import DOMAIN
 from tests.conftest import make_station
@@ -38,11 +39,8 @@ def _patch_network():
     async def _fetch_om(session, lat, lon):
         return None
 
-    async def _fetch_frames(self, frames):
+    async def _fetch_frames(self):
         return {"past": [], "nowcast": []}
-
-    async def _no_op(*args, **kwargs):
-        return None
 
     async def _noop_data(*args, **kwargs):
         return {}
@@ -69,20 +67,20 @@ def _patch_network():
             new=_fetch_om,
         ),
         "mosmix": patch(
-            "custom_components.rainradar.radar_coordinator.fetch_mosmix_forecasts",
-            new=AsyncMock(return_value={}),
+            "custom_components.rainradar.radar_coordinator.fetch_mosmix_run",
+            new=AsyncMock(return_value=None),
         ),
-        "mosmix_ids": patch(
-            "custom_components.rainradar.radar_coordinator.get_mosmix_station_ids",
-            return_value=set(s.station_id for s in STATIONS),
+        "mosmix_stations": patch(
+            "custom_components.rainradar.radar_coordinator.fetch_mosmix_stations",
+            new=AsyncMock(return_value=[make_station("10338", 52.46, 9.68, "Hannover")]),
         ),
         "frames": patch(
-            "custom_components.rainradar.radar_coordinator.RadarDataCoordinator._prefetch_frames",
+            "custom_components.rainradar.radar_coordinator.RadarDataCoordinator._fetch_radar_frames",
             new=_fetch_frames,
         ),
         "warnings": patch(
             "custom_components.rainradar.radar_coordinator.fetch_dwd_warnings",
-            new=_noop_data,
+            new=AsyncMock(return_value=[]),
         ),
         "aq": patch(
             "custom_components.rainradar.radar_coordinator.fetch_openmeteo_air_quality",
@@ -171,7 +169,7 @@ async def test_v1_entry_migrates_to_v3(
             p.stop()
 
     assert v1_config_entry.state is ConfigEntryState.LOADED
-    assert v1_config_entry.version == 7
+    assert v1_config_entry.version == 8
     # locations -> zones, legacy tracker mirrored
     assert v1_config_entry.options["zones"] == ["zone.home"]
     assert v1_config_entry.options["device_trackers"] == ["device_tracker.old_phone"]
@@ -228,7 +226,7 @@ async def test_migration_strips_weathernext_and_cams_leftovers(
         for p in patches.values():
             p.stop()
 
-    assert entry.version == 7
+    assert entry.version == 8
     for key in (
         "enable_weathernext",
         "enable_wn_overlay",
@@ -249,7 +247,7 @@ async def test_migration_strips_weathernext_and_cams_leftovers(
 async def test_migrate_rejects_future_version(hass: HomeAssistant) -> None:
     from custom_components.rainradar import async_migrate_entry
 
-    entry = MockConfigEntry(domain=DOMAIN, title="Rainradar", version=8, data={}, options={})
+    entry = MockConfigEntry(domain=DOMAIN, title="Rainradar", version=9, data={}, options={})
     assert await async_migrate_entry(hass, entry) is False
 
 
@@ -282,11 +280,13 @@ async def test_setup_survives_first_refresh_failure(
     mock_config_entry.add_to_hass(hass)
 
     async def _boom(self):
-        raise RuntimeError("DWD down")
+        from homeassistant.helpers.update_coordinator import UpdateFailed
+
+        raise UpdateFailed("DWD down")
 
     patches = _patch_network()
     patches["first_refresh"] = patch(
-        "custom_components.rainradar.weather_coordinator.WeatherDataCoordinator.async_config_entry_first_refresh",
+        "custom_components.rainradar.weather_coordinator.WeatherDataCoordinator._async_update_data",
         new=_boom,
     )
     for p in patches.values():
@@ -300,11 +300,12 @@ async def test_setup_survives_first_refresh_failure(
             p.stop()
 
     assert mock_config_entry.state is ConfigEntryState.LOADED
-    assert any("Initial weather refresh failed" in r.message for r in caplog.records)
+    assert not mock_config_entry.runtime_data.weather_coordinator.last_update_success
+    assert any("DWD down" in r.message for r in caplog.records)
 
 
 async def test_v2_entry_migrates_to_current_version(hass: HomeAssistant) -> None:
-    """v2 entries gain the current option defaults and end up at v7."""
+    """v2 entries gain the current option defaults and end up at v8."""
     entry = MockConfigEntry(
         domain=DOMAIN,
         title="Rainradar",
@@ -324,7 +325,66 @@ async def test_v2_entry_migrates_to_current_version(hass: HomeAssistant) -> None
             p.stop()
 
     assert entry.state is ConfigEntryState.LOADED
-    assert entry.version == 7
+    assert entry.version == 8
     assert "enable_cams_uv" not in entry.options
     assert not any(key.startswith(("enable_wn_", "enable_pkg_")) for key in entry.options)
     assert "enable_weathernext" not in entry.options
+
+
+async def test_core_minimum_also_applies_to_manual_install(hass):
+    from custom_components.rainradar import async_setup
+
+    with patch("custom_components.rainradar.HA_VERSION", "2026.12.1"):
+        assert not await async_setup(hass, {})
+
+
+@pytest.mark.parametrize("storage_mode", [True, False])
+async def test_register_card_serves_bundle_for_storage_and_yaml(hass, hass_client_no_auth, storage_mode):
+    from homeassistant.components import frontend
+    from homeassistant.components.lovelace import LovelaceData
+    from homeassistant.components.lovelace.const import LOVELACE_DATA
+    from homeassistant.components.lovelace.resources import (
+        ResourceStorageCollection,
+        ResourceYAMLCollection,
+    )
+    from homeassistant.setup import async_setup_component
+
+    from custom_components.rainradar import _register_card
+    from custom_components.rainradar.const import INTEGRATION_VERSION
+
+    old = {"id": "old", "type": "js", "url": "/rainradar/v0.8.0/rainradar-card.js"}
+    other = {"id": "user", "type": "module", "url": "/local/user-card.js"}
+    if storage_mode:
+        resources = ResourceStorageCollection(hass, AsyncMock())
+        await resources.store.async_save({"items": [old, other]})
+    else:
+        resources = ResourceYAMLCollection([old, other])
+    hass.data[LOVELACE_DATA] = LovelaceData("storage" if storage_mode else "yaml", {}, resources, {})
+    hass.data[frontend.DATA_EXTRA_MODULE_URL] = set()
+    assert await async_setup_component(hass, "http", {})
+    await _register_card(hass)
+    await _register_card(hass)
+    url = f"/rainradar/v{INTEGRATION_VERSION}/rainradar-card.js"
+    if storage_mode:
+        assert {item["url"]: item["type"] for item in resources.async_items()} == {other["url"]: "module", url: "js"}
+        assert not hass.data[frontend.DATA_EXTRA_MODULE_URL]
+    else:
+        assert resources.async_items() == [old, other]
+        assert hass.data[frontend.DATA_EXTRA_MODULE_URL] == {url}
+    client = await hass_client_no_auth()
+    response = await client.get(url)
+    assert response.status == 200 and INTEGRATION_VERSION in await response.text()
+
+
+@pytest.mark.parametrize(("version", "stored_key"), [(1, "locations"), (7, "zones")])
+async def test_migration_preserves_named_coordinates(hass, version, stored_key):
+    from custom_components.rainradar import async_migrate_entry
+    from custom_components.rainradar.const import resolve_location_specs
+
+    manual = {"name": "Cabin", "latitude": 52.5, "longitude": 13.4}
+    entry = MockConfigEntry(domain=DOMAIN, version=version, options={stored_key: [manual, "zone.home"]})
+    entry.add_to_hass(hass)
+    assert await async_migrate_entry(hass, entry)
+    assert entry.options["locations"] == [manual]
+    assert entry.options["zones"] == ["zone.home"]
+    assert resolve_location_specs(hass, entry)[0].loc_key == "loc::Cabin"

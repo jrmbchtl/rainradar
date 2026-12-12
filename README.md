@@ -2,11 +2,11 @@
 
 Rainradar is a [Home Assistant](https://www.home-assistant.io/) integration that brings the **Deutscher Wetterdienst (DWD)** rain radar and station data directly into your dashboard. It combines a Python backend with an embedded LitElement + Leaflet frontend card.
 
-![Version](https://img.shields.io/badge/version-0.8.0-blue)
-![Home Assistant](https://img.shields.io/badge/Home%20Assistant-2026.9.0%2B-blue)
+![Version](https://img.shields.io/badge/version-0.9.0-blue)
+![Home Assistant](https://img.shields.io/badge/Home%20Assistant-2026.12.2%2B-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
-No API keys and no accounts required — radar and station data comes from free
+No API keys and no accounts required — radar and station data come from free
 DWD sources, and the UV index comes from Open-Meteo's free air-quality endpoint
 (which serves the CAMS global UV fields).
 
@@ -17,22 +17,26 @@ DWD sources, and the UV index comes from Open-Meteo's free air-quality endpoint
 - **Companion legend card** — `rainradar-legend-card` shows the full 15-band DWD Niederschlagsradar color ramp (trace / light / moderate / heavy / extreme / violent) with mm/h ranges. Add it via the Lovelace card picker.
 - **Station sensors** — temperature, humidity, wind speed/direction, precipitation per configured location, sourced from the nearest DWD station via haversine matching
 - **Device tracker support** — optionally follow one or more tracked devices for dynamic per-location data
-- **Smart location matching** — nearest DWD station automatically picked from the merged TU + FF + RR + KL catalogs
+- **Station matching** — observations use the three nearest CDC stations, with the closest available reading taking priority. Forecasts use the separate MOSMIX station catalog.
 - **Multiple locations** — configure any number of zones and/or device_trackers in the options flow
-- **Animation controls** — play/pause, timeline scrubber, ½× / 1× / 2× speed, recentre, zoom
+- **Animation controls** — play/pause, timeline scrubber, recentre, zoom
 
 ## Data sources
 
 | Source | Data |
 |--------|------|
 | DWD GeoServer WMS (`maps.dwd.de`) | `Niederschlagsradar` composite precipitation PNGs (2h past + 2h nowcast), full-extent 1200×900, EPSG:3857, 5-min cadence |
-| DWD CDC OpenData (`opendata.dwd.de`) | Hourly station observations: temperature, humidity, wind, precipitation |
-| DWD station catalog | TU + FF + RR + KL station coordinates for nearest-station matching |
+| DWD CDC OpenData (`opendata.dwd.de`) | 10-minute, hourly and daily station observations, including precipitation rate, dew point, cloud cover, visibility and soil temperature |
+| DWD MOSMIX-S | Hourly forecasts matched geographically using the separate MOSMIX station catalog and the valid times in each published KML |
+| Open-Meteo forecast API | Current conditions and hourly/daily forecasts, including when the CDC catalog is unavailable |
+| DWD WarnWetter | Severe weather warnings matched to each location |
 | Open-Meteo Air Quality API (`air-quality-api.open-meteo.com`) | Hourly UV index (`uv_index`) and clear-sky UV index (`uv_index_clear_sky`) from the CAMS global model, 5-day horizon |
 
 The radar composite is Germany-only, but the integration asks the WMS for a bbox that extends well beyond the German border (longitudes -2…22, latitudes 42…60) so storms rolling in from France / the Atlantic don't hit a hard "cut-off" edge. Outside the German composite coverage the WMS returns transparent pixels and the OSM basemap shows through.
 
 ## Installation
+
+Requires **Home Assistant Core 2026.12.2 or newer**, including for manual installs.
 
 ### Marketplace (recommended)
 
@@ -43,7 +47,7 @@ HACS. There is nothing to install first.
    first use.
 2. Search for "Rainradar". If it is not in the catalog yet, select
    **Add from link** in the top-right corner, enter
-   `https://github.com/jorim/rainradar`, and add it as an **Integration**.
+   `https://github.com/jrmbchtl/rainradar`, and add it as an **Integration**.
 3. Open the Rainradar page and select **Install**.
 4. Integrations with a config flow usually load immediately. If Home Assistant
    asks for a restart, restart it and then add the integration under
@@ -103,6 +107,7 @@ After adding the integration, add the Rainradar card to any dashboard:
 
 | Field | Description |
 |-------|-------------|
+| `frames_entity` (optional YAML field) | Frames sensor to use when several Rainradar entries are installed or the sensor has been renamed |
 | **Center map on entity** | A `zone.*` or `device_tracker.*` entity to recentre the map on |
 | **Center marker color** | Hex / rgb color for the centre marker (default `#d32f2f`) |
 | **Secondary markers** | List of additional `zone.*` / `device_tracker.*` entities to render as markers on the map (without recentring). Each has its own color. The map's size is set via the dashboard layout, not this card's config. |
@@ -145,20 +150,27 @@ Each configured location creates the following sensors. The `frames` and `statio
 |--------|---------|
 | `sensor.rainradar_radar_frames` | Exposes `attributes.frames = {past, nowcast}`, each a list of `{ts, url}` objects served from the per-entry static path. State = total frame count (48 when all caches populated). |
 | `sensor.rainradar_stations` | State = number of DWD stations loaded into memory. Attributes are empty (the full ~1000-entry catalog was dropped in 0.3.6 because it exceeded the recorder's 16 KiB attribute cap and the card no longer renders station dots). |
-| `sensor.rainradar_<location_name>` | One per configured location with the station snapshot and metadata. |
 
 ## Weather entity
 
-A `weather.rainradar_<location_name>` entity is exposed per location. Hourly forecast entries merge MOSMIX-S over Open-Meteo, and daily/twice-daily forecasts come from Open-Meteo; entries without a DWD weather code get a condition derived from precipitation, cloud cover and temperature. The CAMS all-sky UV series from Open-Meteo feeds `native_uv_index` and the forecast's UV values. The current condition is derived from the latest observation.
+A `weather.rainradar_<location_name>` entity is exposed per location. Hourly forecasts combine MOSMIX-S with Open-Meteo. Daily forecasts use Open-Meteo daily values when available; the fallback daily forecast and the twice-daily forecast group hours in the location’s time zone. Weather codes are interpreted using the issuing provider’s definitions. The CAMS all-sky UV series from Open-Meteo feeds `uv_index` and the forecast's UV values. The current condition is derived from the latest observation.
 
 ## Development
 
 ```sh
-# Install dev dependencies (the prebuild hook does this for you)
-npm install
+# Install locked dev dependencies
+npm ci
 
 # Build frontend card (outputs custom_components/rainradar/frontend/dist/rainradar-card.js)
 npm run build
+
+npx playwright install chromium
+npm run test:card
+
+# Backend checks (Python 3.14, matching Home Assistant Core and pytest fixtures)
+python -m pip install -r requirements_test.txt
+pytest tests/
+ruff check custom_components/rainradar tests/
 
 # Watch mode for iterative development
 npm run watch

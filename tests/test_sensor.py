@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
+import json
+from unittest.mock import AsyncMock, patch
+
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.rainradar.const import DOMAIN
 from tests.conftest import make_station
@@ -55,7 +59,7 @@ async def test_health_sensors_are_diagnostic_on_off(
 
     registry = er.async_get(hass)
     for key in ("weather_health", "radar_health"):
-        uid = f"rainradar_{key}"
+        uid = f"rainradar_{mock_config_entry.entry_id}_{key}"
         entity_id = registry.async_get_entity_id("sensor", DOMAIN, uid)
         assert entity_id, f"{uid} missing"
         registry_entry = registry.async_get(entity_id)
@@ -74,7 +78,7 @@ async def test_station_sensors_are_diagnostic(
     from homeassistant.helpers import entity_registry as er
 
     registry = er.async_get(hass)
-    uid = "rainradar_zone_home_station_name"
+    uid = f"rainradar_{mock_config_entry.entry_id}_zone_home_station_name"
     entity_id = registry.async_get_entity_id("sensor", DOMAIN, uid)
     assert entity_id, f"{uid} missing"
     entry = registry.async_get(entity_id)
@@ -91,7 +95,15 @@ async def test_diagnostics_redacts_and_reports(
         async_get_config_entry_diagnostics,
     )
 
+    private = "device_tracker.alex_private_phone"
+    weather = mock_config_entry.runtime_data.weather_coordinator
+    weather.data["locations"][private] = {"station_id": "private-station", "latitude": 52.1234567}
+    radar_coord = mock_config_entry.runtime_data.radar_coordinator
+    radar_coord.data = {"mosmix_by_location": {private: []}, "frame_error": "failed/private-station/52.1234567"}
     diag = await async_get_config_entry_diagnostics(hass, mock_config_entry)
+    report = json.dumps(diag)
+    for token in (private, "private-station", "52.1234567", "zone.home", mock_config_entry.entry_id):
+        assert token not in report
     assert "config_entry" in diag
     assert "weather_data" in diag
     radar = diag["radar_data"]
@@ -208,10 +220,13 @@ async def test_uv_sensors_report_open_meteo_air_quality_data(
         "uv_index_clear_sky_max": "7.8",
     }
     for key, value in expected.items():
-        uid = f"rainradar_zone_home_{key}"
+        uid = f"rainradar_{entry.entry_id}_zone_home_{key}"
         entity_id = registry.async_get_entity_id("sensor", DOMAIN, uid)
         assert entity_id, f"{uid} missing"
         assert hass.states.get(entity_id).state == value
+
+    weather_id = registry.async_get_entity_id("weather", DOMAIN, f"rainradar_{entry.entry_id}_weather_zone_home")
+    assert hass.states.get(weather_id).attributes["uv_index"] == 5.5
 
     # The CAMS-only max sensor is gone and cleaned up as an orphan.
     assert registry.async_get_entity_id(
@@ -275,7 +290,7 @@ async def test_orphaned_weathernext_entities_are_removed_on_setup(
     await _setup(hass, mock_config_entry)
 
     def sensor_for(unique_id: str) -> str | None:
-        return registry.async_get_entity_id("sensor", DOMAIN, unique_id)
+        return registry.async_get_entity_id("sensor", DOMAIN, unique_id.replace("rainradar_", f"rainradar_{mock_config_entry.entry_id}_", 1))
 
     assert sensor_for("rainradar_zone_home_solar_ghi") is None, (
         f"orphaned entity {orphan.entity_id} should have been removed"
@@ -284,3 +299,80 @@ async def test_orphaned_weathernext_entities_are_removed_on_setup(
         f"orphaned entity {cams_orphan.entity_id} should have been removed"
     )
     assert sensor_for("rainradar_zone_home_temperature") == keeper.entity_id
+
+
+async def test_two_entries_keep_registry_customization_and_overlay_ownership(hass):
+    from homeassistant.helpers import entity_registry as er
+
+    entries = [MockConfigEntry(domain=DOMAIN, version=7, options={"zones": ["zone.home"]}) for _ in range(2)]
+    for entry in entries:
+        entry.add_to_hass(hass)
+    registry = er.async_get(hass)
+    pressure = registry.async_get_or_create("sensor", DOMAIN, "rainradar_zone_home_pressure", config_entry=entries[0])
+    registry.async_update_entity(pressure.entity_id, new_entity_id="sensor.my_barometer", name="My pressure",
+                                 disabled_by=er.RegistryEntryDisabler.USER)
+    registered, unregistered = [], []
+    async def register(call):
+        registered.append(call.data["overlay"]["id"])
+    async def unregister(call):
+        unregistered.append(call.data["overlay_id"])
+    hass.config.components.add("openmap")
+    hass.services.async_register("openmap", "register_overlay", register)
+    hass.services.async_register("openmap", "unregister_overlay", unregister)
+    with ExitStack() as stack:
+        for p in _patch_network().values():
+            stack.enter_context(p)
+        assert await hass.config_entries.async_setup(entries[0].entry_id)
+        await hass.async_block_till_done(wait_background_tasks=True)
+        for entry in entries:
+            for domain, suffix in (("sensor", "radar_frames"), ("sensor", "zone_home_pressure"), ("weather", "weather_zone_home")):
+                uid = f"rainradar_{entry.entry_id}_{suffix}"
+                entity_id = registry.async_get_entity_id(domain, DOMAIN, uid)
+                assert registry.async_get(entity_id).config_entry_id == entry.entry_id
+        survivor = registry.async_get("sensor.my_barometer")
+        assert survivor.id == pressure.id and survivor.name == "My pressure"
+        assert survivor.disabled_by is er.RegistryEntryDisabler.USER
+        assert await hass.config_entries.async_unload(entries[0].entry_id)
+        assert sorted(registered) == sorted(f"rainradar_dwd_radar_{entry.entry_id}" for entry in entries)
+        assert unregistered == [f"rainradar_dwd_radar_{entries[0].entry_id}"]
+        # A radar update alone, even with no fast coordinator tick, publishes a warning.
+        radar = entries[1].runtime_data.radar_coordinator
+        radar.async_set_updated_data({"locations": {"zone::zone.home": {"warning_count": 2}}})
+        warning_id = registry.async_get_entity_id("sensor", DOMAIN, f"rainradar_{entries[1].entry_id}_zone_home_warning_count")
+        assert hass.states.get(warning_id).state == "2"
+
+
+async def test_tracker_startup_stationless_fallback_and_recovery(hass):
+    from homeassistant.helpers import entity_registry as er
+
+    tracker = "device_tracker.phone"
+    entry = MockConfigEntry(domain=DOMAIN, version=8, options={"device_trackers": [tracker]})
+    entry.add_to_hass(hass)
+    om = AsyncMock(side_effect=[{"temperature": 7.0, "weather_code_om": 3}, {"uv_index_max": 4}, None])
+    stations = AsyncMock(side_effect=[[], STATIONS])
+    with ExitStack() as stack:
+        for p in _patch_network().values():
+            stack.enter_context(p)
+        stack.enter_context(patch("custom_components.rainradar.weather_coordinator.fetch_openmeteo_weather", om))
+        stack.enter_context(patch("custom_components.rainradar.weather_coordinator.fetch_stations", stations))
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done(wait_background_tasks=True)
+        uid = f"rainradar_{entry.entry_id}_weather_device_tracker_phone"
+        entity_id = er.async_get(hass).async_get_entity_id("weather", DOMAIN, uid)
+        assert hass.states.get(entity_id).state == "unavailable"
+        om.assert_not_called()
+        stations.assert_not_called()
+        weather = entry.runtime_data.weather_coordinator
+        hass.states.async_set(tracker, "home", {"latitude": 52.47, "longitude": 9.68})
+        await weather.async_refresh()
+        location = weather.data["locations"][f"tracker::{tracker}"]
+        assert location["station_id"] is None and location["weather_code_text"] == "Overcast"
+        assert hass.states.get(entity_id).state == "cloudy"
+        last_success = weather.data["last_update"]
+        await weather.async_refresh()
+        assert not weather.health_state and weather.data["last_update"] == last_success
+        assert hass.states.get(entity_id).state == "unavailable"
+        weather._catalog_retry_at = 0
+        await weather.async_refresh()
+        assert weather.health_state and stations.await_count == 2
+        assert hass.states.get(entity_id).attributes["temperature"] == 12.5

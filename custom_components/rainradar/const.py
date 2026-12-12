@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+import json
 import math
 from pathlib import Path
 from typing import NamedTuple
@@ -10,8 +11,8 @@ class LocationSpec(NamedTuple):
     loc_key: str
     name: str
     source_entity: str
-    latitude: float
-    longitude: float
+    latitude: float | None
+    longitude: float | None
     slug: str
 
 DOMAIN = "rainradar"
@@ -43,9 +44,7 @@ WEATHERNEXT_OPTION_KEYS = (
     "wn_gcp_project_id",
 )
 DEFAULT_SCAN_INTERVAL = 600
-# Per-source refresh cadences. The radar coordinator's main loop is clamped to
-# the radar composite cadence (5 min); the expensive/optional sources below are
-# only refreshed when their own interval elapsed.
+# Each optional source has its own cadence within the configured polling interval.
 FORECAST_SCAN_INTERVAL = 3600  # MOSMIX-S (DWD publishes hourly)
 UV_SCAN_INTERVAL = 3600  # UV index (Open-Meteo)
 WARNINGS_SCAN_INTERVAL = 1800  # DWD WarnWetter JSON
@@ -72,7 +71,7 @@ DWD_WMS_RADAR_STYLE = "niederschlagsradar"
 DWD_WMS_FORMAT = "image/png"
 DWD_WMS_VERSION = "1.1.1"
 
-INTEGRATION_VERSION = "0.8.0"
+INTEGRATION_VERSION = "0.9.0"
 
 ATTR_TEMPERATURE = "temperature"
 ATTR_HUMIDITY = "humidity"
@@ -326,9 +325,9 @@ SENSOR_TYPES = {
         "state_class": "measurement",
     },
     "ozone": {
-        "unit": "DU",
+        "unit": "µg/m³",
         "icon": "mdi:alpha-o-circle-outline",
-        "device_class": None,
+        "device_class": "ozone",
         "state_class": "measurement",
     },
     "air_quality": {
@@ -357,46 +356,42 @@ SENSOR_TYPES = {
     },
 }
 
-# DWD 10-minute "now" product configs
+class CDCProduct(NamedTuple):
+    directory: str
+    filename: str
+    # Provider column -> (sensor field, multiplier into its declared unit).
+    fields: dict[str, tuple[str, float]]
+
+
 CDC_10MIN_PRODUCTS = {
-    "TU": ("air_temperature/now", ["TT_10", "RF_10"], ["temperature", "humidity"]),
-    "FF": ("wind/now", ["FF_10", "DD_10"], ["wind_speed", "wind_direction"]),
-    "RR": ("precipitation/now", ["RWS_10"], ["precipitation"]),
-    "SO": ("solar/now", ["GS_10"], ["solar_radiation"]),
+    "TU": CDCProduct("air_temperature/now", "10minutenwerte_TU_{}_now.zip",
+                     {"TT_10": ("temperature", 1), "RF_10": ("humidity", 1)}),
+    "FF": CDCProduct("wind/now", "10minutenwerte_wind_{}_now.zip",
+                     {"FF_10": ("wind_speed", 3.6), "DD_10": ("wind_direction", 1)}),
+    # mm per 10 minutes -> mm/h; J/cm² over 600 seconds -> W/m².
+    "RR": CDCProduct("precipitation/now", "10minutenwerte_nieder_{}_now.zip",
+                     {"RWS_10": ("precipitation", 6)}),
+    "SO": CDCProduct("solar/now", "10minutenwerte_SOLAR_{}_now.zip",
+                     {"GS_10": ("solar_radiation", 10000 / 600)}),
 }
-
-# DWD 10-minute "now" filename patterns
-CDC_10MIN_FILENAMES = {
-    "TU": "10minutenwerte_TU_{station_id}_now.zip",
-    "FF": "10minutenwerte_wind_{station_id}_now.zip",
-    "RR": "10minutenwerte_nieder_{station_id}_now.zip",
-    "SO": "10minutenwerte_SOLAR_{station_id}_now.zip",
-}
-
-# DWD hourly "recent" product configs
 CDC_HOURLY_PRODUCTS = {
-    "TU": ("air_temperature/recent", ["TT_TU", "RF_TU"], ["temperature", "humidity"]),
-    "FF": ("wind/recent", ["F", "D"], ["wind_speed", "wind_direction"]),
-    "RR": ("precipitation/recent", ["R1"], ["precipitation"]),
-    "DD": ("dew_point/recent", ["TD"], ["dew_point"]),
-    "CO": ("cloudiness/recent", ["N"], ["cloud_cover"]),
-    "VV": ("visibility/recent", ["V_V"], ["visibility"]),
+    "TU": CDCProduct("air_temperature/recent", "stundenwerte_TU_{}_akt.zip",
+                     {"TT_TU": ("temperature", 1), "RF_TU": ("humidity", 1)}),
+    "FF": CDCProduct("wind/recent", "stundenwerte_FF_{}_akt.zip",
+                     {"F": ("wind_speed", 3.6), "D": ("wind_direction", 1)}),
+    "RR": CDCProduct("precipitation/recent", "stundenwerte_RR_{}_akt.zip", {"R1": ("precipitation", 1)}),
+    "TD": CDCProduct("dew_point/recent", "stundenwerte_TD_{}_akt.zip", {"TD": ("dew_point", 1)}),
+    "N": CDCProduct("cloudiness/recent", "stundenwerte_N_{}_akt.zip", {"V_N": ("cloud_cover", 12.5)}),
+    "VV": CDCProduct("visibility/recent", "stundenwerte_VV_{}_akt.zip", {"V_VV": ("visibility", 0.001)}),
 }
-
-# DWD daily product configs
 CDC_DAILY_PRODUCTS = {
-    "KL": ("kl/recent", ["PM", "TXK", "TNK", "SDK", "NM", "UPM"], [
-        "pressure", "temp_max", "temp_min", "sunshine_duration",
-        "cloud_cover", "humidity",
-    ]),
-    # NOTE: there is no per-station daily "WW" product. The only file in
-    # daily/weather_phenomena/recent is a single-station "wetter_tageswerte_*"
-    # with boolean phenomenon columns (NEBEL/GEWITTER/...), not a WW code.
-    # Fetching tageswerte_WW_<id>_akt.zip 404s on every cycle, so weather
-    # codes come from MOSMIX-S / Open-Meteo instead.
-    "EB": ("soil_temperature/recent", ["V_TE002M", "V_TE005M", "V_TE010M"], [
-        "soil_temp_2cm", "soil_temp_5cm", "soil_temp_10cm",
-    ]),
+    "KL": CDCProduct("kl/recent", "tageswerte_KL_{}_akt.zip", {
+        "PM": ("pressure", 1), "TXK": ("temp_max", 1), "TNK": ("temp_min", 1),
+        "SDK": ("sunshine_duration", 1), "NM": ("cloud_cover", 12.5), "UPM": ("humidity", 1),
+    }),
+    "EB": CDCProduct("soil_temperature/recent", "tageswerte_EB_{}_akt.zip", {
+        "V_TE002M": ("soil_temp_2cm", 1), "V_TE005M": ("soil_temp_5cm", 1), "V_TE010M": ("soil_temp_10cm", 1),
+    }),
 }
 
 # DWD weather code to HA condition mapping
@@ -404,12 +399,33 @@ DWD_WW_TO_HA = {}
 for _range, _cond in [
     ((1, 2), "sunny"),
     ((3, 8), "partlycloudy"),
-    ((9, 29), "cloudy"),
-    ((30, 49), "fog"),
+    ((9, 12), "fog"),
+    ((13, 13), "lightning"),
+    ((14, 16), "rainy"),
+    ((17, 17), "lightning"),
+    ((18, 18), "windy"),
+    ((20, 21), "rainy"),
+    ((22, 22), "snowy"),
+    ((23, 23), "snowy-rainy"),
+    ((24, 25), "rainy"),
+    ((26, 26), "snowy"),
+    ((27, 27), "hail"),
+    ((28, 28), "fog"),
+    ((29, 29), "lightning"),
+    ((36, 39), "snowy"),
+    ((40, 49), "fog"),
     ((50, 59), "rainy"),
-    ((60, 69), "rainy"),
+    ((60, 63), "rainy"),
+    ((64, 65), "pouring"),
+    ((66, 67), "rainy"),
+    ((68, 69), "snowy-rainy"),
     ((70, 79), "snowy"),
-    ((80, 99), "lightning"),
+    ((80, 81), "rainy"),
+    ((82, 82), "pouring"),
+    ((83, 84), "snowy-rainy"),
+    ((85, 86), "snowy"),
+    ((87, 90), "hail"),
+    ((91, 99), "lightning-rainy"),
 ]:
     for _code in range(_range[0], _range[1] + 1):
         DWD_WW_TO_HA[_code] = _cond
@@ -523,30 +539,18 @@ WW_CODE_TO_TEXT = {
     99: "Thunderstorm with heavy hail",
 }
 
-# DWD color ramp for radar precipitation intensity (RGB → mm/h)
-# Key colors from the DWD Niederschlagsradar WMS color ramp
-PRECIP_COLORS = [
-    ((0, 255, 255), 0.15),
-    ((0, 200, 255), 0.3),
-    ((0, 200, 0), 0.7),
-    ((0, 150, 0), 1.5),
-    ((0, 100, 0), 2.5),
-    ((200, 200, 0), 3.5),
-    ((255, 255, 0), 5.0),
-    ((255, 200, 0), 7.0),
-    ((255, 150, 0), 10.0),
-    ((255, 100, 0), 15.0),
-    ((255, 0, 0), 30.0),
-    ((200, 0, 0), 50.0),
-    ((255, 0, 255), 87.0),
-    ((200, 0, 200), 110.0),
-    ((100, 0, 200), 130.0),
-    ((0, 0, 255), 150.0),
-]
+# DWD Niederschlagsradar GetStyles bands, shared with the Lovelace legend.
+# Estimate a band by its midpoint; the open-ended top band has only a lower bound.
+with Path(__file__).with_name("radar_bands.json").open(encoding="utf-8") as _bands:
+    PRECIP_COLORS = [
+        (bytes.fromhex(band["color"][1:]),
+         (band["min"] + band["max"]) / 2 if band["max"] is not None else band["min"])
+        for band in json.load(_bands)
+    ]
 
 
 @lru_cache(maxsize=4096)
-def pixel_intensity(r: int, g: int, b: int) -> float:
+def pixel_intensity(r: int, g: int, b: int) -> float | None:
     """Estimate precipitation intensity (mm/h) from a radar pixel RGB value.
 
     ``lru_cache`` keeps this exact (nearest-colour) search cheap: the DWD ramp
@@ -560,7 +564,9 @@ def pixel_intensity(r: int, g: int, b: int) -> float:
         if dist < min_dist:
             min_dist = dist
             best = val
-    return best
+    # GeoServer also draws a magenta contour. Only rain ramp colors (with
+    # a little PNG quantization tolerance) represent a rate.
+    return best if min_dist <= 3 * 4**2 else None
 
 
 def latlon_to_radar_pixel(lat: float, lon: float) -> tuple[int, int]:
@@ -584,25 +590,37 @@ OPEN_METEO_WMO_TO_HA = {
     51: "rainy",
     53: "rainy",
     55: "rainy",
-    56: "snowy",
-    57: "snowy",
+    56: "rainy",
+    57: "rainy",
     61: "rainy",
     63: "rainy",
-    65: "rainy",
-    66: "snowy",
-    67: "snowy",
+    65: "pouring",
+    66: "rainy",
+    67: "rainy",
     71: "snowy",
     73: "snowy",
     75: "snowy",
     77: "snowy",
     80: "rainy",
     81: "rainy",
-    82: "rainy",
+    82: "pouring",
     85: "snowy",
     86: "snowy",
     95: "lightning",
     96: "lightning",
     99: "lightning",
+}
+
+
+OPEN_METEO_CODE_TEXT = {
+    0: "Clear sky", 1: "Mainly clear", 2: "Partly cloudy", 3: "Overcast",
+    45: "Fog", 48: "Depositing rime fog", 51: "Light drizzle", 53: "Moderate drizzle",
+    55: "Dense drizzle", 56: "Light freezing drizzle", 57: "Dense freezing drizzle",
+    61: "Slight rain", 63: "Moderate rain", 65: "Heavy rain", 66: "Light freezing rain",
+    67: "Heavy freezing rain", 71: "Slight snowfall", 73: "Moderate snowfall", 75: "Heavy snowfall",
+    77: "Snow grains", 80: "Slight rain showers", 81: "Moderate rain showers", 82: "Violent rain showers",
+    85: "Slight snow showers", 86: "Heavy snow showers", 95: "Thunderstorm",
+    96: "Thunderstorm with slight hail", 99: "Thunderstorm with heavy hail",
 }
 
 
@@ -678,7 +696,7 @@ def apparent_temperature(temp_c: float, humidity_pct: float, wind_kmh: float) ->
         if temp_c is None or humidity_pct is None:
             return temp_c
         vapor_pressure = humidity_pct / 100 * 6.105 * math.exp(17.27 * temp_c / (237.7 + temp_c))
-        wind = wind_kmh if wind_kmh is not None else 0
+        wind = (wind_kmh or 0) / 3.6  # Steadman uses m/s
         return round(temp_c + 0.33 * vapor_pressure - 0.7 * wind - 4.0, 1)
     except (TypeError, ValueError, OverflowError):
         return temp_c
@@ -720,41 +738,45 @@ def location_slug(name: str) -> str:
     return name.lower().replace(" ", "_").replace("-", "_").replace(".", "_")
 
 
-def resolve_location_specs(hass, entry) -> list[LocationSpec]:
+def _coordinates(attributes) -> tuple[float, float] | tuple[None, None]:
+    try:
+        lat = float(attributes[CONF_LATITUDE])
+        lon = float(attributes[CONF_LONGITUDE])
+    except (KeyError, TypeError, ValueError):
+        return None, None
+    if -90 <= lat <= 90 and -180 <= lon <= 180:
+        return lat, lon
+    return None, None
+
+
+def resolve_location_specs(hass, entry, *, include_unavailable: bool = False) -> list[LocationSpec]:
     """Resolve configured zones/trackers to LocationSpec list."""
     location_specs: list[LocationSpec] = []
 
     for loc in entry.options.get(CONF_LOCATIONS, []):
-        lat = loc.get(CONF_LATITUDE)
-        lon = loc.get(CONF_LONGITUDE)
+        if not isinstance(loc, dict):
+            continue
+        lat, lon = _coordinates(loc)
         name = loc.get(CONF_NAME, "unknown")
-        if lat is not None and lon is not None:
-            location_specs.append(LocationSpec(f"loc::{name}", name, "manual", float(lat), float(lon), location_slug(name)))
+        if lat is not None and lon is not None and isinstance(name, str):
+            location_specs.append(LocationSpec(f"loc::{name}", name, "manual", lat, lon, location_slug(name)))
 
-    zone_entities = normalize_entity_list(entry.options.get(CONF_ZONES))
-    for zone_entity in zone_entities:
-        zone_state = hass.states.get(zone_entity)
-        if zone_state is None:
-            continue
-        zlat = zone_state.attributes.get(CONF_LATITUDE)
-        zlon = zone_state.attributes.get(CONF_LONGITUDE)
-        if zlat is None or zlon is None:
-            continue
-        zname = zone_state.attributes.get("friendly_name", zone_entity)
-        location_specs.append(LocationSpec(f"zone::{zone_entity}", zname, zone_entity, float(zlat), float(zlon), location_slug(zone_entity)))
-
-    tracker_entities = normalize_entity_list(entry.options.get(CONF_DEVICE_TRACKERS))
-    if not tracker_entities:
-        tracker_entities = normalize_entity_list(entry.options.get(CONF_DEVICE_TRACKER))
-    for tracker_entity in tracker_entities:
-        tracker_state = hass.states.get(tracker_entity)
-        if tracker_state is not None:
-            tlat = tracker_state.attributes.get("latitude")
-            tlon = tracker_state.attributes.get("longitude")
-            if tlat is not None and tlon is not None:
-                tname = tracker_state.attributes.get("friendly_name", tracker_entity)
-                location_specs.append(LocationSpec(f"tracker::{tracker_entity}", tname, tracker_entity, float(tlat), float(tlon), location_slug(tracker_entity)))
-
+    zones = normalize_entity_list(entry.options.get(CONF_ZONES))
+    trackers = normalize_entity_list(entry.options.get(CONF_DEVICE_TRACKERS))
+    if not trackers:
+        trackers = normalize_entity_list(entry.options.get(CONF_DEVICE_TRACKER))
+    for kind, entities in (("zone", zones), ("tracker", trackers)):
+        for entity_id in dict.fromkeys(entities):
+            state = hass.states.get(entity_id)
+            attrs = state.attributes if state else {}
+            lat, lon = _coordinates(attrs) if state and state.state not in {"unavailable", "unknown"} else (None, None)
+            if (lat is None or lon is None) and not include_unavailable:
+                continue
+            location_specs.append(LocationSpec(
+                f"{kind}::{entity_id}", attrs.get("friendly_name", entity_id), entity_id,
+                lat, lon,
+                location_slug(entity_id),
+            ))
     return location_specs
 
 

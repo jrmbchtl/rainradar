@@ -143,7 +143,7 @@ def _enabled_sensor_keys(entry: ConfigEntry) -> set[str]:
             {"warning_level", "warning_headline", "warning_count"}
         )
     if not options.get(CONF_ENABLE_AIR_QUALITY, True):
-        keys.discard("air_quality")
+        keys.difference_update({"air_quality", "ozone"})
     return keys
 
 
@@ -267,35 +267,18 @@ async def async_setup_entry(
         )
     )
 
-    _cleanup_deprecated_entities(hass, [loc.slug for loc in location_specs])
+    _cleanup_deprecated_entities(hass, entry)
     async_add_entities(entities)
 
 
-def _cleanup_deprecated_entities(hass: HomeAssistant, slugs: list[str]) -> None:
+def _cleanup_deprecated_entities(hass: HomeAssistant, entry: ConfigEntry) -> None:
     registry = er.async_get(hass)
-    for slug in slugs:
-        for old_key in (
-            "pressure",
-            "alerts",
-            "sunshine",
-            # WeatherNext 3 sensors, removed in 0.7.0.
-            "solar_ghi",
-            "solar_direct",
-            "cloud_cover_low",
-            "cloud_cover_mid",
-            "cloud_cover_high",
-            "wind_speed_100m",
-            "wind_direction_100m",
-            "rain_risk_24h",
-            "frost_risk_24h",
-            "heat_risk_24h",
-            # CAMS sensor, replaced in 0.8.0 by the uv_index_max sensor.
-            "uv_index_max_today",
-        ):
-            unique_id = f"{DOMAIN}_{slug}_{old_key}"
-            entity_id = registry.async_get_entity_id("sensor", DOMAIN, unique_id)
-            if entity_id is not None:
-                registry.async_remove(entity_id)
+    removed = ("_alerts", "_sunshine", "_solar_ghi", "_solar_direct", "_cloud_cover_low",
+               "_cloud_cover_mid", "_cloud_cover_high", "_wind_speed_100m", "_wind_direction_100m",
+               "_rain_risk_24h", "_frost_risk_24h", "_heat_risk_24h", "_uv_index_max_today")
+    for entity in er.async_entries_for_config_entry(registry, entry.entry_id):
+        if entity.domain == "sensor" and entity.platform == DOMAIN and entity.unique_id.endswith(removed):
+            registry.async_remove(entity.entity_id)
 
 
 def _common_device_info(entry: ConfigEntry, suffix: str, name: str, model: str) -> dict:
@@ -320,7 +303,7 @@ class RainradarFramesSensor(CoordinatorEntity, SensorEntity):
     ) -> None:
         super().__init__(coordinator)
         self.entity_description = description
-        self._attr_unique_id = f"{DOMAIN}_radar_frames"
+        self._attr_unique_id = f"{DOMAIN}_{entry.entry_id}_radar_frames"
         self._attr_device_info = _common_device_info(
             entry, "summary", "Rainradar", "Weather Data"
         )
@@ -363,7 +346,7 @@ class RainradarStationsSensor(CoordinatorEntity, SensorEntity):
     ) -> None:
         super().__init__(coordinator)
         self.entity_description = description
-        self._attr_unique_id = f"{DOMAIN}_stations"
+        self._attr_unique_id = f"{DOMAIN}_{entry.entry_id}_stations"
         self._attr_device_info = _common_device_info(
             entry, "summary", "Rainradar", "Weather Data"
         )
@@ -398,60 +381,33 @@ class RainradarLocationSensor(CoordinatorEntity, SensorEntity):
         description: SensorEntityDescription,
         sensor_key: str,
     ) -> None:
-        super().__init__(coordinator)
-        self._radar_coordinator = radar_coordinator
+        radar_keys = {"rain_2h_total", "warning_level", "warning_count", "warning_headline", "air_quality", "ozone"}
+        super().__init__(radar_coordinator if sensor_key in radar_keys else coordinator)
+        self._weather_coordinator = coordinator
         self._entry = entry
         self._loc_key = loc_key
         self._loc_name = loc_name
         self._slug = slug
         self._sensor_key = sensor_key
         self.entity_description = description
-        self._attr_unique_id = f"{DOMAIN}_{slug}_{sensor_key}"
+        self._attr_unique_id = f"{DOMAIN}_{entry.entry_id}_{slug}_{sensor_key}"
         self._attr_device_info = _common_device_info(
             entry, slug, f"Rainradar {loc_name}", "Weather Station"
         )
 
     @property
     def available(self) -> bool:
-        # A sensor backed by radar/warning/air-quality data must not go
-        # unavailable just because the fast weather coordinator hiccuped.
-        weather_ok = bool(self.coordinator.last_update_success and self.coordinator.data)
-        if weather_ok and self._loc_key in (
-            self.coordinator.data.get("locations") or {}
-        ):
-            return True
-        radar = self._radar_coordinator
-        return bool(
-            radar
-            and radar.last_update_success
-            and radar.data
-            and self._loc_key in (radar.data.get("locations") or {})
-        )
+        loc = (self.coordinator.data or {}).get("locations", {}).get(self._loc_key)
+        return self.coordinator.last_update_success and loc is not None and not loc.get("stale", False)
 
     @property
     def native_value(self):
-        data = self.coordinator.data
-        if data is not None:
-            loc_data = data.get("locations", {}).get(self._loc_key, {})
-            field = SENSOR_KEY_MAP.get(self._sensor_key)
-            if field is not None:
-                val = loc_data.get(field)
-                if val is not None:
-                    return val
-        if self._radar_coordinator and self._radar_coordinator.data:
-            radar_loc = self._radar_coordinator.data.get("locations", {}).get(
-                self._loc_key, {}
-            )
-            field = SENSOR_KEY_MAP.get(self._sensor_key)
-            if field is not None:
-                return radar_loc.get(field)
-        return None
+        loc = (self.coordinator.data or {}).get("locations", {}).get(self._loc_key, {})
+        return loc.get(SENSOR_KEY_MAP[self._sensor_key])
 
     @property
     def extra_state_attributes(self) -> dict[str, Any] | None:
-        data = self.coordinator.data
-        if data is None:
-            return None
+        data = self._weather_coordinator.data or {}
         loc_data = data.get("locations", {}).get(self._loc_key, {})
         attrs = {
             ATTR_STATION_NAME: loc_data.get(ATTR_STATION_NAME),
@@ -459,8 +415,8 @@ class RainradarLocationSensor(CoordinatorEntity, SensorEntity):
             ATTR_STATION_ID: loc_data.get(ATTR_STATION_ID),
             ATTR_SOURCE_ENTITY: loc_data.get(ATTR_SOURCE_ENTITY),
         }
-        if self._sensor_key == "air_quality" and self._radar_coordinator:
-            radar_loc = (self._radar_coordinator.data or {}).get(
+        if self._sensor_key == "air_quality":
+            radar_loc = (self.coordinator.data or {}).get(
                 "locations", {}
             ).get(self._loc_key, {})
             for key in ("aqi_us", "pm2_5", "pm10", "nitrogen_dioxide"):
@@ -489,7 +445,7 @@ class RainradarDebugStationSensor(CoordinatorEntity, SensorEntity):
         self._slug = slug
         self._sensor_key = sensor_key
         self.entity_description = description
-        self._attr_unique_id = f"{DOMAIN}_{slug}_{sensor_key}"
+        self._attr_unique_id = f"{DOMAIN}_{entry.entry_id}_{slug}_{sensor_key}"
         self._attr_entity_category = EntityCategory.DIAGNOSTIC
         self._attr_device_info = {
             "identifiers": {(DOMAIN, f"{entry.entry_id}_debug")},
@@ -533,7 +489,7 @@ class RainradarRainSlotsSensor(CoordinatorEntity, SensorEntity):
         self._loc_key = loc_key
         self._loc_name = loc_name
         self._slug = slug
-        self._attr_unique_id = f"{DOMAIN}_{slug}_rain_slots"
+        self._attr_unique_id = f"{DOMAIN}_{entry.entry_id}_{slug}_rain_slots"
         self._attr_device_info = _common_device_info(
             entry, slug, f"Rainradar {loc_name}", "Weather Station"
         )
@@ -544,8 +500,8 @@ class RainradarRainSlotsSensor(CoordinatorEntity, SensorEntity):
         if not data:
             return None
         loc_data = data.get("locations", {}).get(self._loc_key, {})
-        slots = loc_data.get("rain_slots", [])
-        return len(slots) if isinstance(slots, list) else 0
+        slots = loc_data.get("rain_slots")
+        return len(slots) if isinstance(slots, list) else None
 
     @property
     def extra_state_attributes(self) -> dict[str, Any] | None:
@@ -553,9 +509,9 @@ class RainradarRainSlotsSensor(CoordinatorEntity, SensorEntity):
         if not data:
             return None
         loc_data = data.get("locations", {}).get(self._loc_key, {})
-        slots = loc_data.get("rain_slots", [])
+        slots = loc_data.get("rain_slots")
         if not isinstance(slots, list):
-            slots = []
+            return None
         next_ts = slots[0].get("start") if slots else None
         return {"slots": slots, "next_rain": next_ts}
 
@@ -576,7 +532,7 @@ class RainradarTemperatureForecastSensor(CoordinatorEntity, SensorEntity):
         self._loc_key = loc_key
         self._loc_name = loc_name
         self._slug = slug
-        self._attr_unique_id = f"{DOMAIN}_{slug}_temperature_forecast_4h"
+        self._attr_unique_id = f"{DOMAIN}_{entry.entry_id}_{slug}_temperature_forecast_4h"
         self._attr_device_info = _common_device_info(
             entry, slug, f"Rainradar {loc_name}", "Weather Station"
         )
@@ -621,7 +577,7 @@ class RainradarHealthSensor(CoordinatorEntity, SensorEntity):
         super().__init__(coordinator)
         self._coordinator_name = coordinator_name
         self.entity_description = description
-        self._attr_unique_id = f"{DOMAIN}_{description.key}"
+        self._attr_unique_id = f"{DOMAIN}_{entry.entry_id}_{description.key}"
         self._attr_entity_category = EntityCategory.DIAGNOSTIC
         self._attr_device_info = {
             "identifiers": {(DOMAIN, f"{entry.entry_id}_debug")},
@@ -647,4 +603,5 @@ class RainradarHealthSensor(CoordinatorEntity, SensorEntity):
         return {
             "last_update_success": self.coordinator.last_update_success,
             "health_state": getattr(self.coordinator, "health_state", True),
+            "last_update": (self.coordinator.data or {}).get("last_update"),
         }

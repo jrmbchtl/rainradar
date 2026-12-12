@@ -19,17 +19,58 @@ from datetime import UTC, datetime
 import io
 import logging
 import time
+from weakref import WeakKeyDictionary
 import xml.etree.ElementTree as ET
 import zipfile
 
 import aiohttp
 
-from .const import DWD_MOSMIX_BASE
+from .const import DWD_MOSMIX_BASE, FORECAST_SCAN_INTERVAL
+from .station_mapping import DWDStation
 
 _LOGGER = logging.getLogger(__name__)
 
-MOSMIX_UPDATE_INTERVAL = 3600
+MOSMIX_STATIONS_URL = (
+    "https://www.dwd.de/DE/leistungen/met_verfahren_mosmix/"
+    "mosmix_stationskatalog.cfg?view=nasPublication"
+)
+
+
+def _catalog_coordinate(value: str) -> float:
+    """The MOSMIX catalog uses signed degrees.minutes, not decimal degrees."""
+    degrees, minutes = value.lstrip("+-").split(".")
+    coordinate = int(degrees) + int(minutes) / 60
+    return -coordinate if value.startswith("-") else coordinate
+
+
+def _parse_mosmix_stations(text: str) -> list[DWDStation]:
+    stations = []
+    for line in text.splitlines()[2:]:
+        try:
+            lat, lon, _altitude = line[31:].split()
+            station = DWDStation(line[:5].strip(), line[11:31].strip(),
+                                 _catalog_coordinate(lat), _catalog_coordinate(lon))
+        except ValueError:
+            continue
+        stations.append(station)
+    return stations
+
+
+async def fetch_mosmix_stations(session: aiohttp.ClientSession) -> list[DWDStation]:
+    try:
+        async with asyncio.timeout(20), session.get(MOSMIX_STATIONS_URL) as resp:
+            if resp.status == 200:
+                return await asyncio.to_thread(_parse_mosmix_stations, await resp.text(encoding="latin-1"))
+    except (TimeoutError, aiohttp.ClientError) as exc:
+        _LOGGER.debug("MOSMIX station catalog unavailable: %s", exc)
+    return []
+
+
+MOSMIX_LATEST_URL = f"{DWD_MOSMIX_BASE}/MOSMIX_S_LATEST_240.kmz"
+MOSMIX_UPDATE_INTERVAL = FORECAST_SCAN_INTERVAL
 MOSMIX_CACHE_MAX_AGE = MOSMIX_UPDATE_INTERVAL * 2
+# Serialize full-KMZ decodes across entries sharing the same HA session.
+_fetch_locks: WeakKeyDictionary[aiohttp.ClientSession, asyncio.Lock] = WeakKeyDictionary()
 
 # {run_key: (cached_at_ts, _MosmixRun)} — memory-bounded, see _MosmixRun.
 _kml_cache: dict[str, tuple[float, _MosmixRun]] = {}
@@ -66,10 +107,10 @@ MOSMIX_ELEMENT_MAP: dict[str, tuple[str, float, float]] = {
     "Nh": ("cloud_cover_high", 1.0, 0.0),
     "RR1c": ("precip_rate", 1.0, 0.0),
     "RRS1c": ("precip_rate_strat", 1.0, 0.0),
-    "RR3c": ("precip_rate_3h", 0.333, 0.0),
+    "RR3c": ("precip_rate_3h", 1.0, 0.0),
     "Rd02": ("precip_probability", 1.0, 0.0),
-    "SunD1": ("sunshine_duration", 1.0, 0.0),
-    "Rad1h": ("solar_radiation_raw", 0.0002778, 0.0),
+    "SunD1": ("sunshine_duration", 1 / 3600, 0.0),
+    "Rad1h": ("solar_radiation_raw", 1 / 3.6, 0.0),
     "VV": ("visibility_raw", 0.001, 0.0),
     "ww": ("weather_code", 1.0, 0.0),
     "W1W2": ("weather_code_w2", 1.0, 0.0),
@@ -84,10 +125,13 @@ class _MosmixRun:
     candidate filtering keeps working without the full 1.2 GB parse.
     """
 
-    __slots__ = ("cached_at", "forecasts", "missing", "station_ids")
+    __slots__ = ("cached_at", "forecasts", "issue_time", "latest_validators", "missing", "station_ids", "timesteps")
 
     def __init__(self, cached_at: float) -> None:
         self.cached_at = cached_at
+        self.issue_time: datetime | None = None
+        self.latest_validators: dict[str, str] = {}
+        self.timesteps: list[float] = []
         # Only wanted stations: {station_id: [timestep_dict, ...]}
         self.forecasts: dict[str, list[dict[str, float]]] = {}
         # Wanted stations confirmed absent from this run. A station cannot
@@ -143,6 +187,10 @@ def _parse_mosmix_kml_stream(
     # end-event fires when a Placemark's closing tag is reached; at that point
     # its children are complete and clear() frees the subtree immediately.
     for _event, elem in ET.iterparse(kml_stream, events=("end",)):
+        if elem.tag == f"{{{DWD_FORECAST_NS}}}IssueTime" and elem.text:
+            run.issue_time = datetime.fromisoformat(elem.text.strip()).astimezone(UTC)
+        elif elem.tag == f"{{{DWD_FORECAST_NS}}}TimeStep" and elem.text:
+            run.timesteps.append(datetime.fromisoformat(elem.text.strip()).timestamp())
         if elem.tag != KML_PLACEMARK_TAG:
             continue
         name_el = elem.find(KML_NAME_TAG)
@@ -185,7 +233,7 @@ def _cache_run_key() -> str | None:
     ]
     if not fresh:
         return None
-    return max(fresh)[1]
+    return max(run_key for _, run_key in fresh)
 
 
 def get_mosmix_station_ids() -> set[str] | None:
@@ -223,25 +271,22 @@ def _candidate_urls(now: datetime) -> list[str]:
     date_str = now.strftime("%Y%m%d%H")
     return [
         f"{DWD_MOSMIX_BASE}/MOSMIX_S_{date_str}_240.kmz",
-        f"{DWD_MOSMIX_BASE}/MOSMIX_S_LATEST_240.kmz",
+        MOSMIX_LATEST_URL,
     ]
 
 
-def _finalize_forecast(raw_fc: list[dict[str, float]], run_dt: datetime) -> list[dict]:
+def _finalize_forecast(raw_fc: list[dict[str, float]], timesteps: list[float]) -> list[dict]:
     """Convert a raw per-station series into the public forecast shape."""
     result = []
-    for i, fc in enumerate(raw_fc):
-        ts = run_dt.timestamp() + (i + 1) * 3600
+    for ts, fc in zip(timesteps, raw_fc, strict=False):
         entry = {"ts": ts}
         entry.update(fc)
-        if "precip_rate_strat" in entry and "precip_rate" in entry:
-            entry["precipitation"] = entry.pop("precip_rate", 0) + entry.pop(
-                "precip_rate_strat", 0
-            )
-        elif "precip_rate" in entry:
+        # RR1c is total precipitation (already includes stratiform rain).
+        stratiform = entry.pop("precip_rate_strat", None)
+        if "precip_rate" in entry:
             entry["precipitation"] = entry.pop("precip_rate")
-        elif "precip_rate_strat" in entry:
-            entry["precipitation"] = entry.pop("precip_rate_strat")
+        elif stratiform is not None:
+            entry["precipitation"] = stratiform
         if "precip_rate_3h" in entry:
             entry["precipitation_3h"] = entry.pop("precip_rate_3h")
         if "solar_radiation_raw" in entry:
@@ -256,104 +301,94 @@ def _finalize_forecast(raw_fc: list[dict[str, float]], run_dt: datetime) -> list
     return result
 
 
-async def fetch_mosmix_forecasts(
-    session: aiohttp.ClientSession,
-    station_ids: set[str],
-) -> dict[str, list[dict]]:
-    """Fetch MOSMIX-S forecasts for a set of stations (memory-bounded).
+def _read_kmz(payload: bytes, station_ids: set[str]) -> _MosmixRun:
+    with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+        name = next((name for name in archive.namelist() if name.endswith(".kml")), None)
+        if not name:
+            raise ValueError("No KML member")
+        with archive.open(name) as member:
+            return _parse_mosmix_kml_stream(member, wanted=station_ids)
 
-    Streams the KML directly from the KMZ member and materializes only the
-    requested stations. Returns ``{station_id: [hourly entry, ...]}`` —
-    stations absent from MOSMIX are simply missing from the result.
-    """
-    if not station_ids:
-        return {}
-    try:
-        now = datetime.now(UTC)
-        now_ts = time.time()
 
-        _evict_stale_cache(now_ts)
+def next_mosmix_check(issue_ts: float, checked_at: float) -> float:
+    """Check at the next issue hour, or retry a lagging LATEST after ten minutes."""
+    next_run = (int(issue_ts) // 3600 + 1) * 3600
+    if checked_at < next_run:
+        return next_run
+    return min(checked_at + 600, (int(checked_at) // 3600 + 1) * 3600)
 
-        run_key = _cache_run_key()
-        if run_key is not None:
-            run = _kml_cache[run_key][1]
-            missing = station_ids - set(run.forecasts)
-            if not missing or missing <= run.missing:
-                # Fully covered, or every uncovered station is already known
-                # to be absent from this run — never re-download for it.
-                run_dt = datetime.strptime(run_key, "%Y%m%d%H").replace(tzinfo=UTC)
-                return {
-                    sid: _finalize_forecast(run.forecasts[sid], run_dt)
-                    for sid in station_ids
-                    if sid in run.forecasts
+
+async def _load_mosmix_run(session: aiohttp.ClientSession, station_ids: set[str]) -> _MosmixRun | None:
+    now = datetime.now(UTC)
+    checked_at = now.timestamp()
+    _evict_stale_cache(checked_at)
+    key = _cache_run_key()
+    cached = _kml_cache[key][1] if key else None
+    covered = cached is not None and not (station_ids & cached.station_ids) - cached.forecasts.keys() - cached.missing
+    if cached and cached.issue_time and covered and checked_at < next_mosmix_check(cached.issue_time.timestamp(), cached.cached_at):
+        return cached
+
+    last_error = None
+    for url in _candidate_urls(now):
+        # LATEST often lags the issue hour. Revalidate it without downloading
+        # and parsing another full KMZ unless we need a new station's arrays.
+        headers = cached.latest_validators if cached and covered and url == MOSMIX_LATEST_URL else {}
+        try:
+            async with asyncio.timeout(120), session.get(url, headers=headers) as resp:
+                if resp.status == 304 and headers and key and cached:
+                    cached.cached_at = checked_at
+                    _kml_cache[key] = (checked_at, cached)
+                    return cached
+                if resp.status != 200:
+                    last_error = f"HTTP {resp.status}"
+                    continue
+                data = await resp.read()
+            run = await asyncio.to_thread(_read_kmz, data, station_ids)
+            if url == MOSMIX_LATEST_URL:
+                run.latest_validators = {
+                    request: resp.headers[response]
+                    for request, response in (("If-None-Match", "ETag"), ("If-Modified-Since", "Last-Modified"))
+                    if response in resp.headers
                 }
+            if not run.issue_time or not run.timesteps:
+                raise ValueError("Missing issue time or forecast time steps")
+        except (TimeoutError, aiohttp.ClientError, zipfile.BadZipFile, ET.ParseError, ValueError, OSError) as exc:
+            last_error = str(exc) or type(exc).__name__
+            continue
+        key = run.issue_time.strftime("%Y%m%d%H")
+        if (previous := _kml_cache.get(key)) and run.timesteps == previous[1].timesteps:
+            run.forecasts = {**previous[1].forecasts, **run.forecasts}
+            run.missing.update(previous[1].missing)
+        run.missing.update(station_ids - run.forecasts.keys())
+        _kml_cache[key] = (checked_at, run)
+        return run
+    _LOGGER.warning("MOSMIX-S fetch failed: %s", last_error)
+    return None
 
-        last_error: str | None = None
-        for url in _candidate_urls(now):
-            try:
-                async with asyncio.timeout(120):
-                    async with session.get(url) as resp:
-                        if resp.status != 200:
-                            last_error = f"HTTP {resp.status}"
-                            continue
-                        data = await resp.read()
-            except TimeoutError:
-                last_error = "timeout"
-                continue
 
-            kmz = zipfile.ZipFile(io.BytesIO(data))
-            kml_name = next(
-                (n for n in kmz.namelist() if n.endswith(".kml")), None
-            )
-            if kml_name is None:
-                last_error = "KMZ missing KML file"
-                continue
+async def fetch_mosmix_run(
+    session: aiohttp.ClientSession, station_ids: set[str],
+) -> tuple[float, dict[str, list[dict]]] | None:
+    """Return the actual KML issue time and requested stations' valid-time series."""
+    if not station_ids:
+        return None
+    lock = _fetch_locks.setdefault(session, asyncio.Lock())
+    async with lock:
+        run = await _load_mosmix_run(session, station_ids)
+    if not run or not run.issue_time:
+        return None
+    return run.issue_time.timestamp(), {
+        sid: _finalize_forecast(run.forecasts[sid], run.timesteps)
+        for sid in station_ids if sid in run.forecasts
+    }
 
-            def _stream(kmz: zipfile.ZipFile = kmz, kml_name: str = kml_name) -> _MosmixRun:
-                with kmz.open(kml_name) as fh:
-                    return _parse_mosmix_kml_stream(fh, wanted=station_ids)
 
-            # The stream parse is CPU-bound (~8-10 s for 630 MB); run it in a
-            # thread so the event loop stays responsive.
-            run = await asyncio.to_thread(_stream)
-            del data, kmz
-
-            date_prefix = url.rsplit("/", 1)[-1].split("_")[1]
-            cache_key = (
-                date_prefix
-                if date_prefix.isdigit() and len(date_prefix) == 10
-                else now.strftime("%Y%m%d%H")
-            )
-            _kml_cache[cache_key] = (now_ts, run)
-            run_key = cache_key
-            break
-
-        if run_key is None:
-            _LOGGER.warning(
-                "MOSMIX-S fetch failed: %s", last_error or "no URL succeeded"
-            )
-            return {}
-
-        run = _kml_cache[run_key][1]
-        run_dt = datetime.strptime(run_key, "%Y%m%d%H").replace(tzinfo=UTC)
-        found = {
-            sid: _finalize_forecast(run.forecasts[sid], run_dt)
-            for sid in station_ids
-            if sid in run.forecasts
-        }
-        # Remember which wanted stations this run does not contain so the
-        # next call inside the same run returns immediately.
-        run.missing |= station_ids - set(found)
-        for sid in station_ids - set(found):
-            _LOGGER.debug("Station %s not found in MOSMIX-S run %s", sid, run_key)
-        return found
-
-    except TimeoutError:
-        _LOGGER.warning("MOSMIX-S fetch timeout for %s", station_ids)
-        return {}
-    except Exception as exc:
-        _LOGGER.warning("MOSMIX-S fetch failed for %s: %s", station_ids, exc)
-        return {}
+async def fetch_mosmix_forecasts(
+    session: aiohttp.ClientSession, station_ids: set[str],
+) -> dict[str, list[dict]]:
+    """Fetch a batch without materializing other stations' forecast arrays."""
+    result = await fetch_mosmix_run(session, station_ids)
+    return result[1] if result else {}
 
 
 async def fetch_mosmix_forecast(

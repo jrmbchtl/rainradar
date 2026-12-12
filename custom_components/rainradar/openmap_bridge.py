@@ -23,7 +23,7 @@ async def async_register_overlay(hass: HomeAssistant, entry: ConfigEntry) -> Non
             "register_overlay",
             {
                 "overlay": {
-                    "id": OVERLAY_ID,
+                    "id": f"{OVERLAY_ID}_{entry.entry_id}",
                     "name": "Rainradar (DWD)",
                     "type": "rainradar",
                     "entry_id": entry.entry_id,
@@ -38,14 +38,14 @@ async def async_register_overlay(hass: HomeAssistant, entry: ConfigEntry) -> Non
         _LOGGER.debug("OpenMap bridge: register failed: %s", exc)
 
 
-async def async_unregister_overlay(hass: HomeAssistant) -> None:
+async def async_unregister_overlay(hass: HomeAssistant, entry: ConfigEntry) -> None:
     if DOMAIN_OPENMAP not in hass.config.components:
         return
     try:
         await hass.services.async_call(
             DOMAIN_OPENMAP,
             "unregister_overlay",
-            {"overlay_id": OVERLAY_ID},
+            {"overlay_id": f"{OVERLAY_ID}_{entry.entry_id}"},
             blocking=True,
         )
     except Exception as exc:

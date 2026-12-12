@@ -3,15 +3,18 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 import logging
-import os
+from pathlib import Path
+import re
 import shutil
 from typing import TYPE_CHECKING
 
+from awesomeversion import AwesomeVersion
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import Platform
-from homeassistant.core import HomeAssistant
+from homeassistant.const import Platform, __version__ as HA_VERSION
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.typing import ConfigType
+from homeassistant.setup import async_when_setup
 
 from .const import (
     CONF_DEVICE_TRACKER,
@@ -28,6 +31,7 @@ from .const import (
     LocationSpec,
     frames_cache_dir,
     frames_url_prefix,
+    normalize_entity_list,
     resolve_location_specs,
 )
 from .station_mapping import DWDStation
@@ -66,7 +70,10 @@ class RainradarEntryData:
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
-    await _register_card(hass)
+    if AwesomeVersion(HA_VERSION) < AwesomeVersion("2026.12.2"):
+        _LOGGER.error("Rainradar requires Home Assistant Core 2026.12.2 or newer")
+        return False
+    async_when_setup(hass, "frontend", _register_card)
     return True
 
 
@@ -76,10 +83,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     stations: list[DWDStation] = []
     weather_coordinator = WeatherDataCoordinator(hass, entry, stations)
-    radar_coordinator = RadarDataCoordinator(hass, entry, stations)
+    radar_coordinator = RadarDataCoordinator(hass, entry)
     # Resolve once here; platforms consume runtime_data.locations instead of
     # re-resolving zones/trackers again for every platform.
-    location_specs = resolve_location_specs(hass, entry)
+    location_specs = resolve_location_specs(hass, entry, include_unavailable=True)
 
     entry.runtime_data = RainradarEntryData(
         weather_coordinator=weather_coordinator,
@@ -90,32 +97,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     await _register_frames_path(hass, entry.entry_id)
 
-    radar_coordinator.data = {
-        "locations": {
-            loc.loc_key: {
-                "rain_2h_total": 0,
-                "rain_slots": [],
-                "warning_level": 0,
-                "warning_count": 0,
-            }
-            for loc in location_specs
-        }
-    }
-
+    await weather_coordinator.async_refresh()
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-
-    try:
-        await weather_coordinator.async_config_entry_first_refresh()
-    except Exception as exc:
-        _LOGGER.warning(
-            "Initial weather refresh failed for %s; will retry on next interval: %s",
-            entry.entry_id,
-            exc,
-        )
 
     entry.async_create_background_task(
         hass,
-        _initial_radar_refresh(radar_coordinator),
+        radar_coordinator.async_refresh(),
         f"{DOMAIN}_initial_radar_refresh_{entry.entry_id}",
     )
 
@@ -140,7 +127,7 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     NOTE: HA resolves this hook on the integration component (__init__.py),
     NOT on the config flow class.
     """
-    if entry.version > 7:
+    if entry.version > 8:
         # Downgrade from a future version: not supported.
         return False
 
@@ -148,7 +135,8 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if entry.version == 1:
             data = {**entry.data}
             options = {**entry.options}
-            options.setdefault(CONF_ZONES, options.pop(CONF_LOCATIONS, []))
+            if CONF_ZONES not in options:
+                options[CONF_ZONES] = options.pop(CONF_LOCATIONS, [])
             options.setdefault(CONF_DEVICE_TRACKERS, [])
             legacy_tracker = options.get(CONF_DEVICE_TRACKER)
             if legacy_tracker and not options[CONF_DEVICE_TRACKERS]:
@@ -158,7 +146,7 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             )
 
         # v2 -> v3: the optional-source toggles did not exist; defaults
-        # (all disabled) are applied so the flow only shows them when opened.
+        # (all enabled) are applied so the flow only shows them when opened.
         # v1 entries that skipped the v2 toggle defaults get them here too.
         options = {**entry.options}
         for toggle in (
@@ -217,94 +205,69 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             hass, 1, f"{DOMAIN}_cams_{entry.entry_id}", private=True
         ).async_remove()
 
+    if entry.version < 8:
+        from homeassistant.helpers import entity_registry as er
+
+        prefix = f"{DOMAIN}_"
+        scoped = f"{prefix}{entry.entry_id}_"
+
+        @callback
+        def scope_unique_id(entity: er.RegistryEntry) -> dict[str, str] | None:
+            uid = entity.unique_id
+            if entity.platform != DOMAIN or not uid.startswith(prefix) or uid.startswith(scoped):
+                return None
+            return {"new_unique_id": scoped + uid.removeprefix(prefix)}
+
+        await er.async_migrate_entries(hass, entry.entry_id, scope_unique_id)
+        options = dict(entry.options)
+        # Early migrations moved the whole locations list into the zone
+        # selector, including named coordinates with no zone entity.
+        zones = options.get(CONF_ZONES)
+        if isinstance(zones, list) and (manual := [item for item in zones if isinstance(item, dict)]):
+            locations = list(options.get(CONF_LOCATIONS, []))
+            for location in manual:
+                if location not in locations:
+                    locations.append(location)
+            options[CONF_LOCATIONS] = locations
+            options[CONF_ZONES] = normalize_entity_list(zones)
+        hass.config_entries.async_update_entry(entry, options=options, version=8)
+
     _LOGGER.info("Config entry %s migrated to version %s", entry.entry_id, entry.version)
     return True
 
 
-async def _initial_radar_refresh(coordinator):
-    """Run first radar refresh in background so sensors appear immediately."""
-    try:
-        await coordinator.async_refresh()
-    except Exception as exc:
-        _LOGGER.warning(
-            "Initial radar refresh failed; will retry on next interval: %s", exc
-        )
-
-
-async def _register_card(hass: HomeAssistant) -> None:
-    """Register the Lovelace card resource once per HA instance."""
-    registered = hass.data.get(_CARD_REGISTERED_KEY)
-    if registered is hass:
+async def _register_card(hass: HomeAssistant, _component: str = "frontend") -> None:
+    """Serve the versioned bundle; register it in storage or as a frontend module."""
+    if hass.data.get(_CARD_REGISTERED_KEY) or hass.http is None:
         return
+    from homeassistant.components import frontend
+    from homeassistant.components.http import StaticPathConfig
+    from homeassistant.components.lovelace.const import LOVELACE_DATA
+    from homeassistant.components.lovelace.resources import ResourceStorageCollection
 
-    card_path = os.path.join(
-        os.path.dirname(__file__), "frontend/dist/rainradar-card.js"
-    )
-    if not os.path.isfile(card_path):
-        _LOGGER.warning("Rainradar card JS not found at %s", card_path)
-        return
+    card_path = Path(__file__).parent / "frontend" / "dist" / "rainradar-card.js"
     url = f"/{DOMAIN}/v{INTEGRATION_VERSION}/rainradar-card.js"
-
-    if hass.http is not None:
-        try:
-            if hasattr(hass.http, "async_register_static_paths"):
-                from homeassistant.components.http import StaticPathConfig
-
-                await hass.http.async_register_static_paths(
-                    [StaticPathConfig(url, card_path, cache_headers=False)]
-                )
-            else:
-                hass.http.register_static_path(url, card_path, cache_headers=False)
-        except Exception as exc:
-            _LOGGER.warning("Failed to register static path %s: %s", url, exc)
-    else:
-        _LOGGER.debug("Rainradar: http component not available for card URL %s", url)
-
-    try:
-        resources = hass.data.get("lovelace", {}).get("resources")
-        if resources is not None and hasattr(resources, "async_create_item"):
-            items = await resources.async_items()
-            for item in items:
-                item_url = item.get("url", "")
-                if (
-                    f"/{DOMAIN}/" in item_url
-                    and "rainradar-card" in item_url
-                    and item_url != url
-                ):
-                    try:
-                        await resources.async_delete_item(item["id"])
-                        _LOGGER.info(
-                            "Removed stale rainradar card resource: %s", item_url
-                        )
-                    except Exception as exc:
-                        _LOGGER.debug(
-                            "Failed to remove stale resource %s: %s", item_url, exc
-                        )
-            if not any(r.get("url") == url for r in items):
-                await resources.async_create_item(
-                    {"res_type": "js", "url": url}
-                )
-            _LOGGER.info("Rainradar card registered via Lovelace resources")
-            hass.data[_CARD_REGISTERED_KEY] = hass
-            return
-    except Exception as exc:
-        _LOGGER.debug("Lovelace resource registration failed: %s", exc)
-
-    try:
-        from homeassistant.components import frontend
-
+    await hass.http.async_register_static_paths([StaticPathConfig(url, str(card_path), cache_headers=False)])
+    lovelace = hass.data.get(LOVELACE_DATA)
+    resources = lovelace.resources if lovelace else None
+    if isinstance(resources, ResourceStorageCollection):
+        # This public method also loads a not-yet-initialized storage collection.
+        await resources.async_get_info()
+        items = resources.async_items()
+        current = next((item for item in items if item["url"] == url), None)
+        if current is None:
+            await resources.async_create_item({"res_type": "js", "url": url})
+        elif current["type"] != "js":
+            await resources.async_update_item(current["id"], {"res_type": "js"})
+        for item in items:
+            if (not current or item["id"] != current["id"]) and re.fullmatch(
+                r"/rainradar/(?:v[\d.]+/)?rainradar-card\.js(?:\?.*)?", item["url"]
+            ):
+                await resources.async_delete_item(item["id"])
+    elif not resources or not any(item["url"] == url for item in resources.async_items()):
+        # YAML resources belong to the user. The frontend helper adds a module.
         frontend.add_extra_js_url(hass, url)
-        _LOGGER.info("Rainradar card registered via add_extra_js_url")
-        hass.data[_CARD_REGISTERED_KEY] = hass
-        return
-    except Exception as exc:
-        _LOGGER.debug("add_extra_js_url failed: %s", exc)
-
-    _LOGGER.warning(
-        "Could not auto-register Rainradar card at %s. "
-        "Add it as a Lovelace resource manually.",
-        url,
-    )
+    hass.data[_CARD_REGISTERED_KEY] = True
 
 
 async def _register_frames_path(hass: HomeAssistant, entry_id: str) -> None:
@@ -320,8 +283,6 @@ async def _register_frames_path(hass: HomeAssistant, entry_id: str) -> None:
             entry_id,
         )
         return
-    registered.add(entry_id)
-
     cache_dir = frames_cache_dir(hass.config.path(""), entry_id)
     await asyncio.to_thread(cache_dir.mkdir, parents=True, exist_ok=True)
     url = frames_url_prefix(entry_id)
@@ -331,12 +292,16 @@ async def _register_frames_path(hass: HomeAssistant, entry_id: str) -> None:
     await hass.http.async_register_static_paths(
         [StaticPathConfig(url, str(cache_dir), cache_headers=False)]
     )
+    registered.add(entry_id)
     _LOGGER.debug("Rainradar: frames static path registered for %s", entry_id)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
+        from .openmap_bridge import async_unregister_overlay
+
+        await async_unregister_overlay(hass, entry)
         entry.runtime_data = None
     return unload_ok
 
@@ -345,16 +310,9 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Clean up everything this entry owns when the user deletes it.
 
     Unload deliberately keeps the frame cache (a reload re-uses it), so the
-    persistent bits are released here instead: the OpenMap overlay, the frames
-    static route and the frame directory.
+    persisted MOSMIX result, frames route and frame directory are released here.
     """
-    from .openmap_bridge import async_unregister_overlay
     from .radar_coordinator import async_remove_mosmix_store
-
-    try:
-        await async_unregister_overlay(hass)
-    except Exception as exc:  # cleanup must never block removal
-        _LOGGER.debug("OpenMap overlay unregister failed: %s", exc)
 
     await async_remove_mosmix_store(hass, entry.entry_id)
     await _unregister_frames_path(hass, entry.entry_id)

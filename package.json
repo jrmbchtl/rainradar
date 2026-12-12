@@ -1,24 +1,24 @@
 {
   "name": "rainradar-card",
-  "version": "0.1.0",
+  "version": "0.9.0",
   "description": "Rainradar HomeAssistant integration frontend card",
   "private": true,
   "type": "module",
   "scripts": {
     "build": "rollup -c rollup.config.mjs",
     "watch": "rollup -c rollup.config.mjs --watch",
-    "lint": "eslint src/",
-    "prebuild": "npm install"
+    "test:card": "node --test tests/browser/card.test.mjs"
   },
   "dependencies": {
     "leaflet": "^1.9.4",
     "lit": "^3.1.0"
   },
   "devDependencies": {
-    "@rollup/plugin-commonjs": "^25.0.0",
-    "@rollup/plugin-node-resolve": "^15.0.0",
-    "@rollup/plugin-terser": "^0.4.0",
-    "rollup": "^4.0.0",
-    "rollup-plugin-copy": "^3.5.0"
+    "@rollup/plugin-commonjs": "29.1.1",
+    "@rollup/plugin-json": "6.1.0",
+    "@rollup/plugin-node-resolve": "16.1.0",
+    "@rollup/plugin-terser": "1.1.0",
+    "playwright": "1.66.0",
+    "rollup": "4.70.2"
   }
 }

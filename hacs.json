@@ -2,5 +2,5 @@
   "name": "Rainradar",
   "render_readme": true,
   "country": ["DE"],
-  "homeassistant": "2026.9.0"
+  "homeassistant": "2026.12.2"
 }

@@ -28,7 +28,7 @@ STATION_LIST_URLS = (
 )
 
 STATION_PRODUCT_MAP = {
-    "TU_Stundenwerte_Beschreibung_Stationen.txt": {"temperature", "humidity", "wind_speed", "wind_direction", "precipitation"},
+    "TU_Stundenwerte_Beschreibung_Stationen.txt": {"temperature", "humidity"},
     "FF_Stundenwerte_Beschreibung_Stationen.txt": {"wind_speed", "wind_direction"},
     "RR_Stundenwerte_Beschreibung_Stationen.txt": {"precipitation"},
     "KL_Tageswerte_Beschreibung_Stationen.txt": {"pressure", "sunshine_duration", "cloud_cover"},
@@ -57,7 +57,7 @@ class DWDStation:
         self.lat = lat
         self.lon = lon
         self.distance_km = 0.0
-        self.products = products or set()
+        self.products = set(products or ())
 
 
 def _haversine(lat1: float, lon1: float, lat2: float, lon2: float) -> float:

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from itertools import groupby
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from homeassistant.components.weather import (
     Forecast,
@@ -67,6 +69,7 @@ async def async_setup_entry(
 
 class RainradarWeatherEntity(CoordinatorEntity, WeatherEntity):
     _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
+    _attr_native_precipitation_unit = UnitOfLength.MILLIMETERS
     _attr_native_pressure_unit = UnitOfPressure.HPA
     _attr_native_wind_speed_unit = UnitOfSpeed.KILOMETERS_PER_HOUR
     _attr_native_visibility_unit = UnitOfLength.KILOMETERS
@@ -101,11 +104,10 @@ class RainradarWeatherEntity(CoordinatorEntity, WeatherEntity):
         self._loc_name = loc_name
         self._slug = slug
         self._radar_refresh_count = 0
-        self._mosmix_cache: list[dict] | None = None
         self._forecast_signature: tuple[Any, ...] | None = None
         self._merged_cache: list[dict] | None = None
         self._merged_cache_signature: tuple[Any, ...] | None = None
-        self._attr_unique_id = f"{DOMAIN}_weather_{slug}"
+        self._attr_unique_id = f"{DOMAIN}_{entry.entry_id}_weather_{slug}"
         self._attr_name = loc_name
         self._attr_device_info = {
             "identifiers": {(DOMAIN, f"{entry.entry_id}_{slug}")},
@@ -126,9 +128,10 @@ class RainradarWeatherEntity(CoordinatorEntity, WeatherEntity):
     @callback
     def _radar_update_listener(self):
         self._radar_refresh_count += 1
-        mosmix = self._mosmix_forecast()
-        if mosmix:
-            self._mosmix_cache = mosmix
+        self._handle_coordinator_update()
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
         self.async_write_ha_state()
 
         # Only tell HA to rebuild the forecast cache when the forecast inputs
@@ -148,20 +151,11 @@ class RainradarWeatherEntity(CoordinatorEntity, WeatherEntity):
 
     def _forecast_input_signature(self) -> tuple[Any, ...]:
         """Cheap content signature of everything a forecast expansion reads."""
-        om = self._om_hourly_forecast() or []
-        mosmix = self._mosmix_cache or self._mosmix_forecast() or []
-        uv = self._uv_series()
+        # Coordinators publish new lists instead of modifying old series in place.
+        # Retaining the inputs makes equal grids with revised values compare unequal.
         return (
-            len(om),
-            om[0].get("ts") if om else None,
-            om[-1].get("ts") if om else None,
-            len(mosmix),
-            mosmix[0].get("ts") if mosmix else None,
-            mosmix[-1].get("ts") if mosmix else None,
-            len(uv),
-            uv[0].get("ts") if uv else None,
-            uv[-1].get("ts") if uv else None,
-            self._forecast_enabled(),
+            self._om_hourly_forecast(), self._om_daily_forecast(), self._mosmix_forecast(),
+            self._uv_series(), self._loc_data().get("timezone"), self._forecast_enabled(),
         )
 
     @property
@@ -169,7 +163,7 @@ class RainradarWeatherEntity(CoordinatorEntity, WeatherEntity):
         if not (self.coordinator.last_update_success and self.coordinator.data):
             return False
         temperature = self._loc_data().get("temperature")
-        return temperature is not None
+        return temperature is not None and not self._loc_data().get("stale", False)
 
     def _loc_data(self) -> dict:
         data = self.coordinator.data or {}
@@ -233,7 +227,7 @@ class RainradarWeatherEntity(CoordinatorEntity, WeatherEntity):
         return self._loc_data().get("dew_point")
 
     @property
-    def native_uv_index(self):
+    def uv_index(self):
         if not self._uv_enabled():
             return None
         return self._loc_data().get("uv_index")
@@ -263,7 +257,12 @@ class RainradarWeatherEntity(CoordinatorEntity, WeatherEntity):
 
     def _mosmix_forecast(self):
         radar_coord = self._radar_coord
-        if not radar_coord or not radar_coord.last_update_success or not radar_coord.data:
+        if not radar_coord or not radar_coord.data:
+            return None
+        # A tracker can move between the independent weather and radar polls.
+        loc = self._loc_data()
+        position = radar_coord.data.get("locations", {}).get(self._loc_key, {}).get("position")
+        if position != [loc.get("latitude"), loc.get("longitude")]:
             return None
         return radar_coord.data.get("mosmix_by_location", {}).get(self._loc_key)
 
@@ -282,17 +281,8 @@ class RainradarWeatherEntity(CoordinatorEntity, WeatherEntity):
 
     def _merged_hourly(self) -> list[dict] | None:
         om = self._om_hourly_forecast()
-        mosmix = self._mosmix_cache or self._mosmix_forecast()
-        # Both hourly and twice-daily call this; memoize on content so the
-        # merge runs once per data change, not once per forecast query.
-        signature = (
-            len(om) if om else 0,
-            om[0].get("ts") if om else None,
-            om[-1].get("ts") if om else None,
-            len(mosmix) if mosmix else 0,
-            mosmix[0].get("ts") if mosmix else None,
-            mosmix[-1].get("ts") if mosmix else None,
-        )
+        mosmix = self._mosmix_forecast()
+        signature = (om, mosmix)
         if (
             self._merged_cache_signature == signature
             and self._merged_cache is not None
@@ -303,19 +293,17 @@ class RainradarWeatherEntity(CoordinatorEntity, WeatherEntity):
         elif not om:
             merged = mosmix
         else:
-            by_ts = {fc["ts"]: fc for fc in mosmix}
-            merged = []
-            for fc in om:
-                if fc["ts"] in by_ts:
-                    merged.append(by_ts[fc["ts"]])
-                    del by_ts[fc["ts"]]
-                else:
-                    merged.append(fc)
-            for ts in sorted(by_ts):
-                merged.append(by_ts[ts])
+            by_ts = {fc["ts"]: fc for fc in om}
+            for fc in mosmix:
+                ts = fc["ts"]
+                by_ts[ts] = {**by_ts.get(ts, {}), **fc}
+            merged = [by_ts[ts] for ts in sorted(by_ts)]
         self._merged_cache_signature = signature
         self._merged_cache = merged
         return merged
+
+    def _location_timezone(self):
+        return ZoneInfo(self._loc_data().get("timezone", "Europe/Berlin"))
 
     def _om_daily_forecast(self):
         return self._loc_data().get("forecast_daily")
@@ -334,10 +322,7 @@ class RainradarWeatherEntity(CoordinatorEntity, WeatherEntity):
             entry["is_daytime"] = is_daytime
         if "temperature" in fc:
             entry["native_temperature"] = fc["temperature"]
-        if "temp_max" in fc:
-            # A daily/aggregated entry carries both a mean and the day's high;
-            # the high is the correct `native_temperature` for HA's daily
-            # forecast. Prefer it over the mean.
+        elif "temp_max" in fc:
             entry["native_temperature"] = fc["temp_max"]
         if "temp_min" in fc:
             entry["native_templow"] = fc["temp_min"]
@@ -357,14 +342,14 @@ class RainradarWeatherEntity(CoordinatorEntity, WeatherEntity):
             entry["cloud_coverage"] = fc["cloud_cover"]
         if "humidity" in fc:
             entry["humidity"] = fc["humidity"]
-        if "uv_index" in fc:
+        if self._uv_enabled() and "uv_index" in fc:
             entry["uv_index"] = fc["uv_index"]
-        if "weather_code" in fc:
+        if "weather_code" in fc or "weather_code_om" in fc:
             try:
                 entry["condition"] = resolve_condition(
-                    dwd_ww=int(fc["weather_code"]),
-                    mosmix_ww=None,
-                    openmeteo_wmo=None,
+                    dwd_ww=None,
+                    mosmix_ww=fc.get("weather_code"),
+                    openmeteo_wmo=fc.get("weather_code_om"),
                     cloud_cover=fc.get("cloud_cover"),
                     precipitation=fc.get("precipitation"),
                     temperature=fc.get("temperature"),
@@ -413,36 +398,15 @@ class RainradarWeatherEntity(CoordinatorEntity, WeatherEntity):
         om_daily = self._om_daily_forecast()
         if om_daily:
             return self._fc_list(self._apply_uv_to_daily(om_daily))
-        mosmix = self._mosmix_forecast()
-        if not mosmix:
+        hourly = self._merged_hourly()
+        if not hourly:
             return []
-        daily: dict[str, dict] = {}
-        for fc in mosmix:
-            dt = datetime.fromtimestamp(fc["ts"], tz=UTC)
-            day_key = dt.strftime("%Y-%m-%d")
-            if day_key not in daily:
-                daily[day_key] = {"ts": fc["ts"], "temp_min": None, "temp_max": None}
-            d = daily[day_key]
-            for k in ("temperature", "precipitation", "precip_probability",
-                      "wind_speed", "wind_direction", "wind_gust",
-                      "cloud_cover", "humidity", "uv_index", "weather_code"):
-                if k in fc and (k not in d or d.get(k) is None):
-                    d[k] = fc[k]
-            t = fc.get("temperature")
-            if t is not None:
-                if d["temp_min"] is None or t < d["temp_min"]:
-                    d["temp_min"] = t
-                if d["temp_max"] is None or t > d["temp_max"]:
-                    d["temp_max"] = t
-        raw_daily: list[dict] = []
-        for day_key in sorted(daily):
-            d = daily[day_key]
-            d["ts"] = datetime.strptime(day_key + "T12:00:00+00:00",
-                                         "%Y-%m-%dT%H:%M:%S%z").timestamp()
-            for sentinel in ("temp_min", "temp_max"):
-                if d.get(sentinel) is None:
-                    d.pop(sentinel, None)
-            raw_daily.append(d)
+        zone = self._location_timezone()
+        raw_daily = []
+        for day, hours in groupby(hourly, key=lambda fc: datetime.fromtimestamp(fc["ts"], zone).date()):
+            summary = self._period_summary(list(hours))
+            summary["ts"] = datetime.combine(day, datetime.min.time(), zone).timestamp()
+            raw_daily.append(summary)
         return self._fc_list(self._apply_uv_to_daily(raw_daily))
 
     async def async_forecast_hourly(self) -> list[Forecast] | None:
@@ -505,7 +469,7 @@ class RainradarWeatherEntity(CoordinatorEntity, WeatherEntity):
             value = uv.get("uv_index")
             if value is None:
                 continue
-            day = datetime.fromtimestamp(uv["ts"], tz=UTC).strftime("%Y-%m-%d")
+            day = datetime.fromtimestamp(uv["ts"], tz=self._location_timezone()).strftime("%Y-%m-%d")
             if value > by_day.get(day, float("-inf")):
                 by_day[day] = value
         if not by_day:
@@ -516,7 +480,7 @@ class RainradarWeatherEntity(CoordinatorEntity, WeatherEntity):
             if ts is None:
                 result.append(entry)
                 continue
-            day = datetime.fromtimestamp(ts, tz=UTC).strftime("%Y-%m-%d")
+            day = datetime.fromtimestamp(ts, tz=self._location_timezone()).strftime("%Y-%m-%d")
             if day in by_day:
                 result.append({**entry, "uv_index": by_day[day]})
             else:
@@ -532,40 +496,30 @@ class RainradarWeatherEntity(CoordinatorEntity, WeatherEntity):
         return []
 
     def _twice_daily_from_hourly(self, hourly: list[dict]) -> list[Forecast]:
-        periods: dict[str, dict] = {}
-        for fc in hourly:
-            dt = datetime.fromtimestamp(fc["ts"], tz=UTC)
-            hour = dt.hour
-            if hour < 6:
-                day_key = (dt - timedelta(days=1)).strftime("%Y-%m-%d")
-                is_day = False
-            else:
-                day_key = dt.strftime("%Y-%m-%d")
-                is_day = 6 <= hour < 18
-            period_key = f"{day_key}_{'day' if is_day else 'night'}"
-            if period_key not in periods:
-                periods[period_key] = {"ts": fc["ts"], "is_daytime": is_day,
-                                       "count": 0, "temp_sum": 0}
-            p = periods[period_key]
-            p["count"] += 1
-            t = fc.get("temperature")
-            if t is not None:
-                p["temp_sum"] += t
-                if "temp_min" not in p or t < p["temp_min"]:
-                    p["temp_min"] = t
-                if "temp_max" not in p or t > p["temp_max"]:
-                    p["temp_max"] = t
-            for k in ("precipitation", "precip_probability",
-                      "wind_speed", "wind_direction", "wind_gust",
-                      "cloud_cover", "humidity", "uv_index", "weather_code"):
-                if k in fc and (k not in p or p.get(k) is None):
-                    p[k] = fc[k]
+        zone = self._location_timezone()
+
+        def period(fc: dict):
+            local = datetime.fromtimestamp(fc["ts"], zone)
+            return (local - timedelta(hours=6)).date(), 6 <= local.hour < 18
+
         result = []
-        for period_key in sorted(periods):
-            p = periods[period_key]
-            if p["count"] > 0:
-                p["temperature"] = round(p["temp_sum"] / p["count"], 1)
-            entry = self._fc_to_forecast(p, is_daytime=p["is_daytime"])
+        for (_day, is_day), hours in groupby(hourly, key=period):
+            entry = self._fc_to_forecast(self._period_summary(list(hours)), is_daytime=is_day)
             if entry:
                 result.append(entry)
+        return result
+
+    @staticmethod
+    def _period_summary(hours: list[dict]) -> dict:
+        """Aggregate measured values; missing samples are never zeroes."""
+        result = dict(hours[0])
+        for field, key, aggregate in (
+            ("temperature", "temp_min", min), ("temperature", "temperature", max),
+            ("precipitation", "precipitation", sum), ("uv_index", "uv_index", max),
+            ("precip_probability", "precip_probability", max), ("wind_speed", "wind_speed", max),
+            ("wind_gust", "wind_gust", max),
+        ):
+            values = [hour[field] for hour in hours if hour.get(field) is not None]
+            if values:
+                result[key] = round(aggregate(values), 2)
         return result

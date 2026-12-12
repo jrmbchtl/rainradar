@@ -91,7 +91,7 @@ def _result_options(
 class RainradarConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Handle the rainradar config flow."""
 
-    VERSION = 7
+    VERSION = 8
 
     def _get_default_zones(self) -> list[str]:
         if self.hass.states.get("zone.home") is not None:
@@ -136,7 +136,7 @@ class RainradarOptionsFlow(config_entries.OptionsFlow):
         current_locations = entry.options.get(CONF_LOCATIONS, [])
 
         zones = normalize_entity_list(entry.options.get(CONF_ZONES))
-        if not zones and self.hass.states.get("zone.home") is not None:
+        if CONF_ZONES not in entry.options and self.hass.states.get("zone.home") is not None:
             zones = ["zone.home"]
 
         device_trackers = normalize_entity_list(entry.options.get(CONF_DEVICE_TRACKERS))

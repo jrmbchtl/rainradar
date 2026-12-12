@@ -19,3 +19,17 @@ jobs:
           pip install -r requirements_test.txt
       - name: Run test suite
         run: pytest tests/ -q --tb=short
+
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: git diff --exit-code -- custom_components/rainradar/frontend/dist
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:card

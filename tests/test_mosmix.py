@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 import io
 import logging
 import time
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 import zipfile
 
 import pytest
+from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.rainradar import mosmix
-from tests.mosmix_fixtures import SAMPLE_KMZ, build_kml
+from custom_components.rainradar.const import DOMAIN, LocationSpec
+from custom_components.rainradar.radar_coordinator import RadarDataCoordinator
+from tests.mosmix_fixtures import SAMPLE_KMZ, build_kml, build_kmz
 
 
 @pytest.fixture(autouse=True)
@@ -228,3 +232,76 @@ async def test_stream_parse_memory_bounded():
     tracemalloc.stop()
     assert len(run.station_ids) == 5648
     assert peak < 50 * 1024 * 1024, f"stream parse peak too high: {peak/1e6:.0f}MB"
+
+
+async def test_cdc_number_collision_resolves_mosmix_by_position(hass, freezer):
+    # Munich's CDC ID is 03379: looking it up in MOSMIX gives Cranwell, UK.
+    freezer.move_to("2026-09-06T07:45:00Z")
+    catalog = mosmix._parse_mosmix_stations(
+        "header\n------\n"
+        "03379 EGYD CRANWELL              53.02   -0.30    67\n"
+        "10384 EDDI BERLIN-TEMPELHOF      52.28   13.24    50\n"
+        "10865 ---- MUENCHEN STADT        48.10   11.32   515\n"
+    )
+    assert catalog[0].lon == -0.5
+    assert catalog[1].lat == pytest.approx(52 + 28 / 60)
+    kml = build_kml({"03379": {"TTT": "260.15"}, "10384": {"TTT": "280.15"}, "10865": {"TTT": "290.15"}})
+    session = _session_with_kmz(build_kmz(kml))
+    entry = MockConfigEntry(domain=DOMAIN)
+    entry.add_to_hass(hass)
+    radar = RadarDataCoordinator(hass, entry)
+    locations = [LocationSpec("munich", "Munich", "manual", 48.16, 11.54, "munich"),
+                 LocationSpec("berlin", "Berlin", "manual", 52.47, 13.40, "berlin")]
+    with patch("custom_components.rainradar.radar_coordinator.fetch_mosmix_stations", return_value=catalog), patch(
+        "custom_components.rainradar.radar_coordinator.aiohttp_client.async_get_clientsession", return_value=session
+    ):
+        assert await radar._refresh_mosmix(locations, time.time())
+        stored = await radar._mosmix_store.async_load()
+        restarted = RadarDataCoordinator(hass, entry)
+        await restarted._hydrate_mosmix()
+        moved = locations[0]._replace(latitude=52.47, longitude=13.40)
+        assert await restarted._refresh_mosmix([moved], time.time())
+        assert restarted._cached_mosmix[moved.loc_key][0]["temperature"] == 7
+    assert stored["by_location"]["munich"][0]["temperature"] == 17
+    assert stored["by_location"]["berlin"][0]["temperature"] == 7
+    assert session.get.call_count == 1
+
+
+async def test_incremental_requests_keep_stations_and_kml_valid_times(freezer):
+    freezer.move_to("2026-09-06T08:01:00Z")
+    kml = build_kml({"01001": {"TTT": "280 281", "RR1c": "2 3", "RRS1c": "1 2"},
+                     "01048": {"TTT": "278 279"}})
+    # A non-consecutive step distinguishes KML metadata from run + index math.
+    kml = kml.replace(b"T09:00:00Z", b"T12:00:00Z")
+    session = _session_with_kmz(build_kmz(kml))
+    await mosmix.fetch_mosmix_forecasts(session, {"01001"})
+    await mosmix.fetch_mosmix_forecasts(session, {"01048"})
+    issue, forecasts = await mosmix.fetch_mosmix_run(session, {"01001", "01048"})
+    assert session.get.call_count == 2
+    assert mosmix.get_cached_run_key() == "2026090607"  # LATEST can be one run behind
+    assert datetime.fromtimestamp(issue, UTC).hour == 7
+    assert datetime.fromtimestamp(forecasts["01001"][1]["ts"], UTC).hour == 12
+    assert forecasts["01001"][0]["precipitation"] == 2
+    # An older published run cannot suppress checking for its replacement for an hour.
+    freezer.tick(601)
+    await mosmix.fetch_mosmix_forecasts(session, {"01001"})
+    assert session.get.call_count == 3
+
+
+async def test_lagging_latest_revalidates_only_when_stations_are_cached(freezer):
+    freezer.move_to("2026-09-06T08:01:00Z")
+    missing = MagicMock(status=404)
+    ok = MagicMock(status=200, headers={"ETag": '"previous-run"'})
+    ok.read = AsyncMock(return_value=SAMPLE_KMZ)
+    unchanged = MagicMock(status=304)
+    unchanged.read = AsyncMock()
+    session = _session_with_responses([missing, ok, missing, unchanged, missing, ok])
+    first = await mosmix.fetch_mosmix_run(session, {"01001"})
+    freezer.tick(601)
+    assert await mosmix.fetch_mosmix_run(session, {"01001"}) == first
+    assert session.get.call_args.kwargs["headers"] == {"If-None-Match": '"previous-run"'}
+    unchanged.read.assert_not_awaited()
+    # The strings-only index contains 01048, but its arrays were never decoded.
+    assert await mosmix.fetch_mosmix_forecast(session, "01048")
+    assert session.get.call_args.kwargs["headers"] == {}
+    assert ok.read.await_count == 2

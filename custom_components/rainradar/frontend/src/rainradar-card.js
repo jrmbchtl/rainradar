@@ -1,9 +1,10 @@
 import { LitElement, html, css, nothing } from "lit";
 import L from "leaflet";
+import DWD_RADAR_BANDS from "../../radar_bands.json";
 
-const CARD_VERSION = "0.8.0";
+const CARD_VERSION = "0.9.0";
 const OSM_URL = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
-const OSM_ATTR = "&copy; <a href='https://openstreetmap.org'>OSM</a>";
+const OSM_ATTR = "&copy; <a href='https://www.openstreetmap.org/copyright'>OpenStreetMap contributors</a>";
 
 const DEFAULT_CENTER = [51.1657, 10.4515];
 const DEFAULT_ZOOM = 7;
@@ -72,6 +73,14 @@ if (typeof window !== "undefined") {
   _dwarn("load", `rainradar-card.js v${CARD_VERSION} loaded; debug=${window.__RAINRADAR_DEBUG}`);
 }
 
+function isPickerPreview(card) {
+  // Lovelace renders its picker previews inside nested shadow roots.
+  for (let el = card; el; el = el.parentElement || el.getRootNode().host) {
+    if (el.matches("hui-card-picker, hui-dialog-create-card, hui-card-preview")) return true;
+  }
+  return false;
+}
+
 class RainradarCard extends LitElement {
   static properties = {
     hass: { type: Object },
@@ -102,7 +111,6 @@ class RainradarCard extends LitElement {
     this._timer = null;
     this._retryTimer = null;
     this._resizeObserver = null;
-    this._lastFramesSignature = null;
     this._lastCenterKey = null;
     this._hassRef = null;
     this._debug = _isDebugFromUrl();
@@ -286,6 +294,7 @@ class RainradarCard extends LitElement {
     this.config = merged;
     _dlog("setConfig", merged);
     if (oldConfig && this._map) {
+      if (oldConfig.frames_entity !== merged.frames_entity) this._buildFrames();
       if (oldConfig.center_entity !== merged.center_entity ||
           oldConfig.default_location !== merged.default_location) {
         this._lastCenterKey = null;
@@ -346,12 +355,14 @@ class RainradarCard extends LitElement {
     return {
       past,
       nowcast,
-      lastUpdate: attrs.last_update || null,
       frameError: attrs.frame_error || null,
     };
   }
 
   _getFramesAttributes() {
+    if (this.config?.frames_entity) {
+      return this.hass?.states?.[this.config.frames_entity]?.attributes || null;
+    }
     if (this._framesEntityId) {
       const cached = this.hass?.states?.[this._framesEntityId];
       if (cached?.attributes) return cached.attributes;
@@ -374,8 +385,12 @@ class RainradarCard extends LitElement {
     return null;
   }
 
-  _framesSignature(frames) {
-    return `${frames.lastUpdate || ""}|${frames.past.length}|${frames.nowcast.length}`;
+  _framesChanged({ past, nowcast }) {
+    if (this._frames.length !== past.length + nowcast.length) return true;
+    return this._frames.some((frame, i) => {
+      const next = i < past.length ? past[i] : nowcast[i - past.length];
+      return frame.ts !== next.ts || frame.url !== next.url;
+    });
   }
 
   _buildFrames() {
@@ -393,6 +408,10 @@ class RainradarCard extends LitElement {
     this._preloaded = new Set();
 
     const data = this._getFramesData();
+    if (!data || (!data.past.length && !data.nowcast.length)) {
+      this._overlay?.remove();
+      this._overlay = null;
+    }
     if (!data) {
       this._timeLabel = "Waiting for radar data...";
       _dlog("frames", "no sensor data yet");
@@ -423,7 +442,6 @@ class RainradarCard extends LitElement {
     }
 
     this._showingNoData = false;
-    this._lastFramesSignature = this._framesSignature(data);
 
     if (!this._map) {
       _dlog("frames", "frames ready but no map yet");
@@ -647,7 +665,7 @@ class RainradarCard extends LitElement {
     this._debug = _isDebugFromUrl();
     if (this._debug) {
       window.__RAINRADAR_DEBUG = true;
-      _dlog("connect", "v" + CARD_VERSION, "preview=" + this._isInPreviewContext());
+      _dlog("connect", "v" + CARD_VERSION, "preview=" + isPickerPreview(this));
     }
     // Synchronously detect the card-picker preview context. If we are inside
     // one, do absolutely nothing: no CSS load, no ResizeObserver, no
@@ -656,54 +674,20 @@ class RainradarCard extends LitElement {
     // settles; any async work we schedule can keep the spinner spinning
     // forever and trip the picker's `parentElement.shadowRoot is null`
     // race when it tears the preview down.
-    this._isPreview = this._isInPreviewContext();
+    this._isPreview = isPickerPreview(this);
     if (this._isPreview) {
       return;
     }
-    // Real dashboard: defer map init so the host layout settles first.
-    if (!this._map) {
-      queueMicrotask(() => this._initMap());
-    }
-  }
-
-  firstUpdated() {
-    if (this._isPreview) {
-      return;
-    }
-    this._preloaded = new Set();
-    try {
-      this._loadLeafletCSS();
-    } catch (e) {
-      // ignore CSS load failure
-    }
-    try {
+    this.updateComplete.then(() => {
+      if (!this.isConnected || this._isPreview || this._resizeObserver) return;
       this._resizeObserver = new ResizeObserver(() => {
-        if (this._map) {
-          setTimeout(() => this._map.invalidateSize(false), 80);
-        } else if (!this._isPreview) {
-          this._initMap();
-        }
+        if (!this.isConnected) return;
+        if (this._map) this._map.invalidateSize(false);
+        else this._initMap();
       });
       this._resizeObserver.observe(this);
-    } catch (e) {
-      // ResizeObserver not supported
-    }
-  }
-
-  _isInPreviewContext() {
-    let el = this.parentElement;
-    while (el) {
-      const tag = (el.tagName || "").toLowerCase();
-      if (
-        tag === "hui-card-picker" ||
-        tag === "hui-dialog-create-card" ||
-        tag === "hui-card-preview"
-      ) {
-        return true;
-      }
-      el = el.parentElement;
-    }
-    return false;
+      this._initMap();
+    });
   }
 
   _initMap() {
@@ -773,14 +757,7 @@ class RainradarCard extends LitElement {
         this._buildFrames();
         if (this._map) {
           this._map.attributionControl.addAttribution("DWD");
-          setTimeout(() => {
-            try {
-              this._map.invalidateSize(false);
-              _dlog("map", "invalidateSize done", this._map.getSize());
-            } catch (e) {
-              // ignore
-            }
-          }, 200);
+          this._map.invalidateSize(false);
         }
       });
     } catch (e) {
@@ -793,14 +770,11 @@ class RainradarCard extends LitElement {
     if (changed.has("hass") && this.hass && this.hass !== this._hassRef) {
       this._hassRef = this.hass;
       const data = this._getFramesData();
-      if (!data) {
+      if (data ? this._framesChanged(data) : this._frames.length > 0) {
         this._buildFrames();
-      } else if (this._framesSignature(data) !== this._lastFramesSignature) {
-        this._buildFrames();
-      } else {
-        this._updateCenterMarker();
-        this._updateSecondaryMarkers();
       }
+      this._updateCenterMarker();
+      this._updateSecondaryMarkers();
     }
   }
 
@@ -813,7 +787,9 @@ class RainradarCard extends LitElement {
       this._map = null;
     }
     this._overlay = null;
+    this._osmLayer = null;
     this._centerMarker = null;
+    this._lastCenterKey = null;
     this._secondaryMarkers = [];
     this._lastSecondaryKey = null;
     if (this._resizeObserver) {
@@ -825,6 +801,7 @@ class RainradarCard extends LitElement {
     // Reset preview flag so a subsequent connect to a real dashboard goes
     // through the normal init path.
     this._isPreview = false;
+    this._playing = false;
   }
 
   render() {
@@ -1180,30 +1157,6 @@ try {
   customElements.define("rainradar-card-editor", RainradarCardEditor);
 } catch (e) {}
 
-// Full DWD Niederschlagsradar color ramp (from GetLegendGraphic on the
-// WMS at https://maps.dwd.de/geoserver/dwd/ows). The map card no longer
-// ships an inline legend (it was too sparse — 4 bands, and the user
-// wants the full breakdown). This standalone card is added via the
-// Lovelace card picker and shows every band, in order of intensity, with
-// its mm/h range.
-const DWD_RADAR_BANDS = [
-  { color: "#00e8e8", label: "trace",         range: "0.1 – 0.2" },
-  { color: "#00d070", label: "very light",    range: "0.2 – 0.4" },
-  { color: "#00d000", label: "light",         range: "0.4 – 1.0" },
-  { color: "#00b800", label: "light–moderate", range: "1.0 – 2.0" },
-  { color: "#b4e600", label: "moderate",      range: "2.0 – 3.0" },
-  { color: "#f0e800", label: "moderate",      range: "3.0 – 5.0" },
-  { color: "#ffc800", label: "moderate–heavy", range: "5.0 – 7.5" },
-  { color: "#ff9600", label: "heavy",         range: "7.5 – 10" },
-  { color: "#ff6400", label: "heavy",         range: "10 – 15" },
-  { color: "#ff0000", label: "very heavy",    range: "15 – 30" },
-  { color: "#c80000", label: "very heavy",    range: "30 – 45" },
-  { color: "#c80064", label: "extreme",       range: "45 – 75" },
-  { color: "#c800c8", label: "extreme",       range: "75 – 100" },
-  { color: "#9600c8", label: "extreme",       range: "100 – 150" },
-  { color: "#0000c8", label: "violent",       range: "≥ 150" },
-];
-
 class RainradarLegendCard extends LitElement {
   static properties = {
     hass: { type: Object },
@@ -1298,28 +1251,12 @@ class RainradarLegendCard extends LitElement {
     // real dashboard. The picker tears the preview down by checking
     // shadowRoot / parentElement chain; any microtask scheduled here
     // can keep the spinner spinning past the teardown.
-    this._isPreview = this._isInPreviewContext();
+    this._isPreview = isPickerPreview(this);
   }
 
   disconnectedCallback() {
     super.disconnectedCallback();
     this._isPreview = false;
-  }
-
-  _isInPreviewContext() {
-    let el = this.parentElement;
-    while (el) {
-      const tag = (el.tagName || "").toLowerCase();
-      if (
-        tag === "hui-card-picker" ||
-        tag === "hui-dialog-create-card" ||
-        tag === "hui-card-preview"
-      ) {
-        return true;
-      }
-      el = el.parentElement;
-    }
-    return false;
   }
 
   render() {
@@ -1337,7 +1274,7 @@ class RainradarLegendCard extends LitElement {
             <div class="band">
               <span class="swatch" style="background:${b.color};"></span>
               <span class="label">${b.label}</span>
-              <span class="range">${b.range}</span>
+              <span class="range">${b.max === null ? `≥ ${b.min}` : `${b.min} – ${b.max}`}</span>
             </div>
           `
         )}
@@ -1352,17 +1289,13 @@ try {
 } catch (e) {}
 
 window.customCards = window.customCards || [];
-window.customCards.push({
-  type: "rainradar-card",
-  name: "Rainradar",
-  description: "DWD rain radar map with animation for Germany",
-  preview: true,
-});
-window.customCards.push({
-  type: "rainradar-legend-card",
-  name: "Rainradar Legend",
-  description: "Full DWD Niederschlagsradar color legend (15 bands, mm/h)",
-  preview: true,
-});
+for (const card of [
+  { type: "rainradar-card", name: "Rainradar", description: "DWD rain radar map with animation for Germany" },
+  { type: "rainradar-legend-card", name: "Rainradar Legend", description: "Full DWD Niederschlagsradar color legend (15 bands, mm/h)" },
+]) {
+  if (!window.customCards.some((item) => item.type === card.type)) {
+    window.customCards.push({ ...card, preview: true });
+  }
+}
 
 export { RainradarCard, RainradarLegendCard };

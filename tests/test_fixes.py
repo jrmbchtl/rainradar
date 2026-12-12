@@ -10,15 +10,19 @@ from __future__ import annotations
 from io import BytesIO
 from pathlib import Path
 import time
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 import zipfile
 
 from homeassistant import config_entries
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from PIL import Image
+import pytest
+from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.rainradar.const import (
+    CDC_10MIN_PRODUCTS,
+    CDC_HOURLY_PRODUCTS,
     CONF_ENABLE_AIR_QUALITY,
     CONF_ENABLE_UV,
     CONF_ENABLE_WARNINGS,
@@ -68,7 +72,7 @@ class _FakeSession:
         return self._responses.pop(0)
 
 
-async def test_user_flow_creates_v7_entry_without_secrets(
+async def test_user_flow_creates_v8_entry_without_secrets(
     hass: HomeAssistant,
 ) -> None:
     """The flow no longer stores any credential handle or CAMS options."""
@@ -100,7 +104,7 @@ async def test_user_flow_creates_v7_entry_without_secrets(
 
     assert result["type"] == FlowResultType.CREATE_ENTRY
     entry = result["result"]
-    assert entry.version == 7
+    assert entry.version == 8
     assert entry.data == {}
     assert "enable_cams_uv" not in entry.options
     assert not hasattr(entry.runtime_data, "cams_coordinator")
@@ -130,7 +134,7 @@ async def test_v5_entry_drops_icon_eu_option(hass: HomeAssistant) -> None:
         for p in patches.values():
             p.stop()
 
-    assert entry.version == 7
+    assert entry.version == 8
     assert "enable_icon_eu" not in entry.options
 
 
@@ -158,22 +162,22 @@ async def test_cdc_cache_skips_refetch_and_handles_304(hass: HomeAssistant) -> N
         "custom_components.rainradar.weather_coordinator.aiohttp_client.async_get_clientsession",
         return_value=session,
     ):
-        first = await coordinator._get_zip_text(
-            "https://example.invalid", "hourly", "stundenwerte_TU_01001_akt.zip"
+        first = await coordinator._get_observation(
+            "https://example.invalid", CDC_HOURLY_PRODUCTS["TU"], "01001", 3600
         )
-        assert first is not None and "12.5" in first
+        assert first == {"temperature": 12.5}
         # Second call inside the TTL must not touch the network at all.
-        second = await coordinator._get_zip_text(
-            "https://example.invalid", "hourly", "stundenwerte_TU_01001_akt.zip"
+        second = await coordinator._get_observation(
+            "https://example.invalid", CDC_HOURLY_PRODUCTS["TU"], "01001", 3600
         )
         assert second == first
         assert len(session.calls) == 1
 
         # Expire the TTL and let the server answer 304.
-        url = "https://example.invalid/hourly/stundenwerte_TU_01001_akt.zip"
-        coordinator._text_cache[url]["ts"] = time.time() - 10_000
-        third = await coordinator._get_zip_text(
-            "https://example.invalid", "hourly", "stundenwerte_TU_01001_akt.zip"
+        url = "https://example.invalid/air_temperature/recent/stundenwerte_TU_01001_akt.zip"
+        coordinator._observation_cache[url]["ts"] = time.monotonic() - 10_000
+        third = await coordinator._get_observation(
+            "https://example.invalid", CDC_HOURLY_PRODUCTS["TU"], "01001", 3600
         )
 
     assert third == first
@@ -197,11 +201,11 @@ async def test_cdc_10min_is_never_cached(hass: HomeAssistant) -> None:
         "custom_components.rainradar.weather_coordinator.aiohttp_client.async_get_clientsession",
         return_value=session,
     ):
-        await coordinator._get_zip_text(
-            "https://example.invalid", "10min", "10minutenwerte_TU_01001_now.zip"
+        await coordinator._get_observation(
+            "https://example.invalid", CDC_10MIN_PRODUCTS["TU"], "01001"
         )
-        await coordinator._get_zip_text(
-            "https://example.invalid", "10min", "10minutenwerte_TU_01001_now.zip"
+        await coordinator._get_observation(
+            "https://example.invalid", CDC_10MIN_PRODUCTS["TU"], "01001"
         )
 
     assert len(session.calls) == 2
@@ -242,14 +246,14 @@ def test_sample_frames_decodes_each_frame_once() -> None:
 def test_slots_from_pixels_closes_gap_and_totals() -> None:
     """Rain slots split on dry frames and accumulate intensity *interval."""
     pixels = [
-        ("2026-01-01T10:00:00Z", (0, 0, 0, 0)),
-        ("2026-01-01T10:05:00Z", (255, 0, 0, 255)),  # 30 mm/h red
+        ("2026-01-01T10:00:00Z", (255, 255, 255, 0)),
+        ("2026-01-01T10:05:00Z", (255, 0, 0, 255)),  # midpoint of 30-45 mm/h band
         ("2026-01-01T10:10:00Z", (255, 0, 0, 255)),
-        ("2026-01-01T10:15:00Z", (0, 0, 0, 0)),
+        ("2026-01-01T10:15:00Z", (255, 255, 255, 0)),
     ]
     slots, total = _slots_from_pixels(pixels)
     assert len(slots) == 1
-    assert total == 5.0  # 30 mm/h * 2 * (5/60 h)
+    assert total == 6.25  # 37.5 mm/h * 2 * (5/60 h)
 
 
 def test_interpolate_4h_returns_points_only_between_samples() -> None:
@@ -280,7 +284,7 @@ async def test_mosmix_result_survives_restart(hass: HomeAssistant) -> None:
 
     async def _fetch(session, ids):
         calls.append(set(ids))
-        return {
+        return now - now % 3600, {
             sid: [{"ts": now + 3600, "temperature": 10.0}] for sid in ids
         }
 
@@ -302,7 +306,7 @@ async def test_mosmix_result_survives_restart(hass: HomeAssistant) -> None:
     entry.add_to_hass(hass)
     patches = _patch_network()
     patches["mosmix"] = patch(
-        "custom_components.rainradar.radar_coordinator.fetch_mosmix_forecasts",
+        "custom_components.rainradar.radar_coordinator.fetch_mosmix_run",
         new=_fetch,
     )
     for p in patches.values():
@@ -479,10 +483,119 @@ async def test_v6_entry_drops_cams_options_and_store(hass: HomeAssistant) -> Non
         for p in patches.values():
             p.stop()
 
-    assert entry.version == 7
+    assert entry.version == 8
     assert "enable_cams_uv" not in entry.options
     assert "cams_api_token" not in entry.options
     assert entry.options[CONF_ENABLE_UV] is True
     assert "credentials_key" not in entry.data
     assert await cred_store.async_load() is None
     assert entry.runtime_data.locations
+
+
+async def test_forecast_frame_is_replaced_by_observation(hass, tmp_path):
+    entry = MockConfigEntry(domain=DOMAIN)
+    entry.add_to_hass(hass)
+    radar = RadarDataCoordinator(hass, entry)
+    radar._cache_dir = tmp_path
+    start, valid, later = (f"2026-12-11T10:{minute}:00Z" for minute in ("00", "05", "10"))
+    def png(color):
+        buf = BytesIO()
+        Image.new("RGB", (1200, 900), color).save(buf, "PNG")
+        return buf.getvalue()
+
+    wet, dry = png("#fe0000"), png("white")
+    session = _FakeSession([_FakeResponse(200, dry), _FakeResponse(200, wet),
+                            _FakeResponse(200, dry), _FakeResponse(200, wet)])
+    with patch("custom_components.rainradar.radar_coordinator.aiohttp_client.async_get_clientsession", return_value=session):
+        first = await radar._prefetch_frames({"past": [start], "nowcast": [valid]})
+        second = await radar._prefetch_frames({"past": [start, valid], "nowcast": [later]})
+        again = await radar._prefetch_frames({"past": [start, valid], "nowcast": [later]})
+    assert second == again
+    assert len(session.calls) == 4
+    predicted, observed = first["nowcast"][0], second["past"][1]
+    assert predicted["ts"] == observed["ts"] and predicted["url"] != observed["url"]
+    for frame, expected in ((predicted, (254, 0, 0, 255)), (observed, (255, 255, 255, 0))):
+        with Image.open(tmp_path / frame["url"].removeprefix(radar._url_prefix + "/")) as image:
+            assert image.getpixel((0, 0)) == expected
+    # Processing failure must not replace a published PNG or leave a partial file.
+    path = tmp_path / "existing.png"
+    path.write_bytes(wet)
+    with pytest.raises(OSError):
+        radar._write_frame(path, b"not a PNG")
+    assert path.read_bytes() == wet and not list(tmp_path.rglob("*.tmp"))
+
+
+async def test_radar_and_warning_outage_do_not_mean_dry_or_clear(hass, mock_config_entry):
+    from datetime import UTC, datetime, timedelta
+
+    mock_config_entry.add_to_hass(hass)
+    radar = RadarDataCoordinator(hass, mock_config_entry)
+    now = datetime.now(UTC).replace(microsecond=0)
+    def frame(minutes):
+        stamp = (now + timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return {"ts": stamp, "url": "/frame.png"}
+
+    frames = {"past": [frame(0)], "nowcast": [frame(i * 5) for i in range(1, 25)]}
+    key = "zone::zone.home"
+    dry = [(f["ts"], (255, 255, 255, 0)) for f in frames["nowcast"]]
+    radar._last_frame_error = "provider offline"
+    with patch.object(radar, "_fetch_radar_frames", new=AsyncMock(side_effect=[
+        {"past": [], "nowcast": []}, {"past": [], "nowcast": []}, frames])), patch.object(
+        radar, "_refresh_mosmix", return_value=False
+    ), patch("custom_components.rainradar.radar_coordinator.fetch_dwd_warnings", side_effect=[None, [], []]), patch(
+        "custom_components.rainradar.radar_coordinator._sample_frames", return_value={key: dry}
+    ):
+        await radar.async_refresh()
+        assert not radar.last_update_success and not radar.health_state and radar.data is None
+        await radar.async_refresh()
+        assert not radar.health_state
+        loc = radar.data["locations"][key]
+        assert loc["warning_count"] == 0 and loc["rain_2h_total"] is None
+        radar._last_frame_error = None
+        await radar.async_refresh()
+    assert radar.health_state and radar.data["locations"][key]["rain_2h_total"] == 0
+    assert _slots_from_pixels([("2026-12-11T10:00:00Z", (125, 125, 125, 0))]) is None
+    assert _slots_from_pixels([("2026-12-11T10:00:00Z", (255, 0, 255, 255))]) is None
+
+
+async def test_optional_sources_expire_independently_when_radar_is_offline(hass, freezer):
+    """One location's successful AQ refresh cannot refresh another location's sample."""
+    freezer.move_to("2026-12-11T12:00:00Z")
+    tracker = "device_tracker.phone"
+    phone = f"tracker::{tracker}"
+    home = "zone::zone.home"
+    hass.states.async_set("zone.home", "0", {"latitude": 52.0, "longitude": 10.0})
+    hass.states.async_set(tracker, "home", {"latitude": 52.0, "longitude": 10.0})
+    entry = MockConfigEntry(domain=DOMAIN, options={"zones": ["zone.home"], "device_trackers": [tracker]})
+    entry.add_to_hass(hass)
+    radar = RadarDataCoordinator(hass, entry)
+    weather_location = {"latitude": 52.0, "longitude": 10.0, "forecast_hourly": [
+        {"ts": time.time(), "temperature": 3}, {"ts": time.time() + 4 * 3600, "temperature": 4}]}
+    entry.runtime_data = MagicMock(weather_coordinator=MagicMock(last_update_success=True, data={
+        "locations": {phone: weather_location}}))
+    radar._last_frame_error = "offline"
+    aq = AsyncMock(side_effect=[{"aqi_european": 10}, {"aqi_european": 11}, None, None, {"aqi_european": 12}])
+    with patch.object(radar, "_fetch_radar_frames", return_value={"past": [], "nowcast": []}), patch.object(
+        radar, "_refresh_mosmix", return_value=False
+    ), patch("custom_components.rainradar.radar_coordinator.fetch_openmeteo_air_quality", aq), patch(
+        "custom_components.rainradar.radar_coordinator.fetch_dwd_warnings", side_effect=[[], None]
+    ):
+        await radar.async_refresh()
+        assert not radar.health_state and radar.last_update_success
+        initial = radar.data
+        assert initial["locations"][phone]["temperature_forecast_4h"]
+        freezer.tick(600)
+        hass.states.async_set(tracker, "away", {"latitude": 51.0, "longitude": 10.0})
+        await radar.async_refresh()
+        assert radar.data["last_update"] == initial["last_update"]
+        assert radar.data["locations"][home]["aqi_european"] == 10
+        assert radar.data["locations"][phone]["warning_count"] == 0
+        assert "temperature_forecast_4h" not in radar.data["locations"][phone]
+        assert "aqi_european" not in radar.data["locations"][phone]
+        freezer.tick(1201)
+        await radar.async_refresh()
+    assert radar.last_update_success and not radar.health_state
+    assert radar.data["source_updates"]["warnings"] == initial["source_updates"]["warnings"]
+    assert "warning_count" not in radar.data["locations"][phone]
+    assert "aqi_european" not in radar.data["locations"][home]
+    assert radar.data["locations"][phone]["aqi_european"] == 12

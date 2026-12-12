@@ -2,7 +2,7 @@
 
 Rainradar is a [Home Assistant](https://www.home-assistant.io/) integration that brings the **Deutscher Wetterdienst (DWD)** rain radar and station data directly into your dashboard. It combines a Python backend with an embedded LitElement + Leaflet frontend card.
 
-![Version](https://img.shields.io/badge/version-0.9.0-blue)
+[![Version](https://img.shields.io/github/v/release/jrmbchtl/rainradar)](https://github.com/jrmbchtl/rainradar/releases)
 ![Home Assistant](https://img.shields.io/badge/Home%20Assistant-2026.12.2%2B-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
@@ -179,6 +179,42 @@ npm run watch
 cp -r custom_components/rainradar /path/to/ha/config/custom_components/
 # restart HA, then hard-reload browser (Lovelace caches card JS aggressively)
 ```
+
+## Releasing
+
+Home Assistant, HACS and the Marketplace read the version from the **latest
+published GitHub release tag**, and the release body is what users see as the
+changelog. A bare commit or tag is not enough — the release must be published.
+
+For every release:
+
+1. Bump the version in all of these places (they must stay identical):
+   - `custom_components/rainradar/manifest.json`
+   - `custom_components/rainradar/const.py` (`INTEGRATION_VERSION`)
+   - `custom_components/rainradar/frontend/src/rainradar-card.js` (`CARD_VERSION`)
+   - `package.json` and `package-lock.json` (root `version` in both)
+2. Rebuild the card and commit the bundle: `npm ci && npm run build`.
+3. Add a `## [X.Y.Z] - YYYY-MM-DD` section to `CHANGELOG.md`.
+4. Run the verification suite (see Development above).
+5. Commit, then tag and push:
+
+   ```sh
+   git tag -a vX.Y.Z -m "X.Y.Z"
+   git push origin main --follow-tags
+   ```
+
+6. Publish the GitHub release with the changelog as the body:
+
+   ```sh
+   gh release create vX.Y.Z --title "X.Y.Z" --notes-file /tmp/release-notes.md
+   ```
+
+   The tag-triggered `Release` workflow can do this automatically: it extracts
+   the matching `CHANGELOG.md` section and creates the release. Publishing from
+   the GitHub web UI with the same body works too.
+
+The release body is the changelog shown in Home Assistant, so write it for
+users: what changed, what was fixed, and anything that requires action.
 
 ## License
 

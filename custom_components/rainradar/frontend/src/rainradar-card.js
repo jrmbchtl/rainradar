@@ -2,7 +2,7 @@ import { LitElement, html, css, nothing } from "lit";
 import L from "leaflet";
 import DWD_RADAR_BANDS from "../../radar_bands.json";
 
-const CARD_VERSION = "0.9.0";
+const CARD_VERSION = "0.9.1";
 const OSM_URL = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
 const OSM_ATTR = "&copy; <a href='https://www.openstreetmap.org/copyright'>OpenStreetMap contributors</a>";
 

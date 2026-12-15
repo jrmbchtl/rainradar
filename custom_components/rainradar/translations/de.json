@@ -8,10 +8,14 @@
           "zones": "Zonen",
           "device_trackers": "Gerätetracker",
           "scan_interval": "Aktualisierungsintervall (Sekunden)",
-          "enable_forecast": "MOSMIX-S-Vorhersage aktivieren (stündlich)",
-          "enable_uv": "UV-Index aktivieren (Open-Meteo)",
+          "enable_forecast": "DWD-MOSMIX- & ICON-Vorhersage aktivieren",
+          "enable_uv": "UV-Index aktivieren (Open-Meteo CAMS)",
           "enable_warnings": "DWD-Unwetterwarnungen aktivieren",
-          "enable_air_quality": "Luftqualitätsindex aktivieren (Open-Meteo)"
+          "enable_air_quality": "Luftqualitätsindex & Ozon aktivieren (Open-Meteo)",
+          "enable_pollen": "Pollenflugvorhersage & CAMS-Pollenkonzentration aktivieren",
+          "enable_particulates": "Feinstaub & Spurengase aktivieren (PM2.5, PM10, NO2, SO2, CO, NH3, Staub)",
+          "enable_thermal_stress": "DWD-Wärmebelastung & Biowetter aktivieren",
+          "enable_fire_danger": "DWD-Wald- & Graslandbrandgefahr aktivieren"
         }
       }
     },
@@ -30,15 +34,273 @@
           "zones": "Zonen",
           "device_trackers": "Gerätetracker",
           "scan_interval": "Aktualisierungsintervall (Sekunden)",
-          "enable_forecast": "MOSMIX-S-Vorhersage aktivieren (stündlich)",
-          "enable_uv": "UV-Index aktivieren (Open-Meteo)",
+          "enable_forecast": "DWD-MOSMIX- & ICON-Vorhersage aktivieren",
+          "enable_uv": "UV-Index aktivieren (Open-Meteo CAMS)",
           "enable_warnings": "DWD-Unwetterwarnungen aktivieren",
-          "enable_air_quality": "Luftqualitätsindex aktivieren (Open-Meteo)"
+          "enable_air_quality": "Luftqualitätsindex & Ozon aktivieren (Open-Meteo)",
+          "enable_pollen": "Pollenflugvorhersage & CAMS-Pollenkonzentration aktivieren",
+          "enable_particulates": "Feinstaub & Spurengase aktivieren (PM2.5, PM10, NO2, SO2, CO, NH3, Staub)",
+          "enable_thermal_stress": "DWD-Wärmebelastung & Biowetter aktivieren",
+          "enable_fire_danger": "DWD-Wald- & Graslandbrandgefahr aktivieren"
         }
       }
     },
     "error": {
       "no_locations": "Wähle mindestens eine Zone oder einen Gerätetracker aus."
+    }
+  },
+  "entity": {
+    "sensor": {
+      "radar_frames": {
+        "name": "Radarbilder"
+      },
+      "stations": {
+        "name": "Stationen"
+      },
+      "weather_health": {
+        "name": "Wetterstatus",
+        "state": {
+          "on": "OK",
+          "off": "Problem"
+        }
+      },
+      "radar_health": {
+        "name": "Radarstatus",
+        "state": {
+          "on": "OK",
+          "off": "Problem"
+        }
+      },
+      "temperature": {
+        "name": "Temperatur"
+      },
+      "humidity": {
+        "name": "Luftfeuchtigkeit"
+      },
+      "wind_speed": {
+        "name": "Windgeschwindigkeit"
+      },
+      "wind_direction": {
+        "name": "Windrichtung"
+      },
+      "condition": {
+        "name": "Wetterzustand",
+        "state": {
+          "clear-night": "Klar, Nacht",
+          "cloudy": "Bewölkt",
+          "exceptional": "Außergewöhnlich",
+          "fog": "Nebel",
+          "hail": "Hagel",
+          "lightning": "Gewitter",
+          "lightning-rainy": "Gewitter mit Regen",
+          "partlycloudy": "Teilweise bewölkt",
+          "pouring": "Starkregen",
+          "rainy": "Regnerisch",
+          "snowy": "Schneefall",
+          "snowy-rainy": "Schneeregen",
+          "sunny": "Sonnig",
+          "windy": "Windig",
+          "windy-variant": "Windig, bewölkt"
+        }
+      },
+      "pressure": {
+        "name": "Luftdruck"
+      },
+      "dew_point": {
+        "name": "Taupunkt"
+      },
+      "cloud_cover": {
+        "name": "Bewölkung"
+      },
+      "wind_gust": {
+        "name": "Windböen"
+      },
+      "precipitation": {
+        "name": "Niederschlag"
+      },
+      "precip_probability": {
+        "name": "Niederschlagswahrscheinlichkeit"
+      },
+      "rain_rate": {
+        "name": "Regenrate"
+      },
+      "snow_rate": {
+        "name": "Schneerate"
+      },
+      "fresh_snow": {
+        "name": "Neuschnee"
+      },
+      "snow_depth": {
+        "name": "Schneehöhe"
+      },
+      "rain_24h": {
+        "name": "Regen letzte 24 Std."
+      },
+      "snow_24h": {
+        "name": "Schnee letzte 24 Std."
+      },
+      "solar_radiation": {
+        "name": "Globalstrahlung"
+      },
+      "direct_normal_irradiance": {
+        "name": "Direktstrahlung (DNI)"
+      },
+      "sunshine_duration": {
+        "name": "Sonnenscheindauer"
+      },
+      "visibility": {
+        "name": "Sichtweite"
+      },
+      "weather_code": {
+        "name": "Wettercode"
+      },
+      "weather_code_text": {
+        "name": "Wetterbeschreibung"
+      },
+      "apparent_temperature": {
+        "name": "Gefühlte Temperatur"
+      },
+      "surface_temp_5cm": {
+        "name": "Bodennähe-Temperatur (5 cm)"
+      },
+      "thunderstorm_probability": {
+        "name": "Gewitterwahrscheinlichkeit"
+      },
+      "freezing_rain_probability": {
+        "name": "Gefrierender-Regen-Wahrscheinlichkeit"
+      },
+      "fog_probability": {
+        "name": "Nebelwahrscheinlichkeit"
+      },
+      "cape": {
+        "name": "Gewitterenergie (CAPE)"
+      },
+      "freezing_level_height": {
+        "name": "Nullgradgrenze"
+      },
+      "uv_index": {
+        "name": "UV-Index"
+      },
+      "uv_index_max": {
+        "name": "UV-Index Maximum"
+      },
+      "uv_index_clear_sky": {
+        "name": "UV-Index wolkenlos"
+      },
+      "uv_index_clear_sky_max": {
+        "name": "UV-Index wolkenlos Maximum"
+      },
+      "rain_2h_total": {
+        "name": "Regen nächste 2 Std."
+      },
+      "rain_slots": {
+        "name": "Regenzeitfenster"
+      },
+      "temperature_forecast_4h": {
+        "name": "Temperaturvorhersage (4 Std.)"
+      },
+      "warning_level": {
+        "name": "Warnstufe"
+      },
+      "warning_headline": {
+        "name": "Warnmeldung"
+      },
+      "warning_count": {
+        "name": "Anzahl Warnungen"
+      },
+      "ozone": {
+        "name": "Ozon"
+      },
+      "air_quality": {
+        "name": "Luftqualität"
+      },
+      "pm2_5": {
+        "name": "Feinstaub PM2.5"
+      },
+      "pm10": {
+        "name": "Feinstaub PM10"
+      },
+      "nitrogen_dioxide": {
+        "name": "Stickstoffdioxid"
+      },
+      "sulphur_dioxide": {
+        "name": "Schwefeldioxid"
+      },
+      "carbon_monoxide": {
+        "name": "Kohlenmonoxid"
+      },
+      "ammonia": {
+        "name": "Ammoniak"
+      },
+      "dust": {
+        "name": "Staub"
+      },
+      "aerosol_optical_depth": {
+        "name": "Aerosol-Optische Dicke"
+      },
+      "pollen_risk": {
+        "name": "Pollenbelastung",
+        "state": {
+          "none": "Keine",
+          "low": "Gering",
+          "low_moderate": "Gering bis mäßig",
+          "moderate": "Mäßig",
+          "moderate_high": "Mäßig bis hoch",
+          "high": "Hoch"
+        }
+      },
+      "alder_pollen": {
+        "name": "Erlenpollen"
+      },
+      "birch_pollen": {
+        "name": "Birkenpollen"
+      },
+      "grass_pollen": {
+        "name": "Gräserpollen"
+      },
+      "mugwort_pollen": {
+        "name": "Beifußpollen"
+      },
+      "olive_pollen": {
+        "name": "Olivenpollen"
+      },
+      "ragweed_pollen": {
+        "name": "Ambrosiapollen"
+      },
+      "thermal_stress": {
+        "name": "Wärmebelastung",
+        "state": {
+          "none": "Keine Belastung",
+          "slight": "Schwache Wärmebelastung",
+          "moderate": "Mäßige Wärmebelastung",
+          "strong": "Starke Wärmebelastung",
+          "extreme": "Extreme Wärmebelastung"
+        }
+      },
+      "forest_fire_danger": {
+        "name": "Waldbrandgefahr"
+      },
+      "grassland_fire_danger": {
+        "name": "Graslandbrandgefahr"
+      },
+      "soil_temp_2cm": {
+        "name": "Bodentemperatur 2 cm"
+      },
+      "soil_temp_5cm": {
+        "name": "Bodentemperatur 5 cm"
+      },
+      "soil_temp_10cm": {
+        "name": "Bodentemperatur 10 cm"
+      },
+      "station_name": {
+        "name": "Stationsname"
+      },
+      "station_id": {
+        "name": "Stations-ID"
+      },
+      "station_distance": {
+        "name": "Stationsentfernung"
+      }
     }
   }
 }

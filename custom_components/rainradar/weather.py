@@ -26,20 +26,28 @@ from .const import (
     CONF_ENABLE_UV,
     DOMAIN,
     INTEGRATION_VERSION,
+    is_daytime_at,
     resolve_condition,
     resolve_location_specs,
 )
 from .weather_coordinator import WeatherDataCoordinator
 
-CONDITION_ICONS = {
-    "sunny": "mdi:weather-sunny",
-    "partlycloudy": "mdi:weather-partly-cloudy",
-    "cloudy": "mdi:weather-cloudy",
-    "fog": "mdi:weather-fog",
-    "rainy": "mdi:weather-rainy",
-    "snowy": "mdi:weather-snowy",
-    "lightning": "mdi:weather-lightning",
-    "exceptional": "mdi:alert",
+_CONDITION_SEVERITY = {
+    "sunny": 1,
+    "clear-night": 1,
+    "partlycloudy": 2,
+    "cloudy": 3,
+    "fog": 4,
+    "windy": 5,
+    "windy-variant": 5,
+    "rainy": 6,
+    "snowy": 7,
+    "snowy-rainy": 8,
+    "pouring": 9,
+    "hail": 10,
+    "lightning": 11,
+    "lightning-rainy": 12,
+    "exceptional": 0,
 }
 
 
@@ -182,14 +190,16 @@ class RainradarWeatherEntity(CoordinatorEntity, WeatherEntity):
             return cond
         code = loc.get("weather_code")
         if code is not None and isinstance(code, (int, float)):
-            from .const import condition_from_dwd_ww
-            return condition_from_dwd_ww(int(code))
+            return resolve_condition(
+                dwd_ww=int(code),
+                mosmix_ww=None,
+                openmeteo_wmo=None,
+                cloud_cover=None,
+                precipitation=None,
+                temperature=None,
+                is_daytime=is_daytime_at(loc.get("latitude"), loc.get("longitude")),
+            )
         return None
-
-    @property
-    def icon(self) -> str | None:
-        cond = self.condition
-        return CONDITION_ICONS.get(cond, "mdi:weather-cloudy") if cond else "mdi:weather-cloudy"
 
     @property
     def native_temperature(self):
@@ -316,7 +326,13 @@ class RainradarWeatherEntity(CoordinatorEntity, WeatherEntity):
     def _om_hourly_forecast(self):
         return self._loc_data().get("forecast_hourly")
 
-    def _fc_to_forecast(self, fc: dict, is_daytime: bool | None = None) -> dict | None:
+    def _fc_to_forecast(
+        self,
+        fc: dict,
+        is_daytime: bool | None = None,
+        *,
+        include_templow: bool = True,
+    ) -> dict | None:
         ts = fc.get("ts")
         if ts is None:
             return None
@@ -325,14 +341,23 @@ class RainradarWeatherEntity(CoordinatorEntity, WeatherEntity):
         }
         if is_daytime is not None:
             entry["is_daytime"] = is_daytime
+            effective_daytime = is_daytime
+        elif not include_templow:
+            loc = self._loc_data()
+            effective_daytime = is_daytime_at(
+                loc.get("latitude"), loc.get("longitude"), ts
+            )
+        else:
+            effective_daytime = True
         if "temperature" in fc:
             entry["native_temperature"] = fc["temperature"]
         elif "temp_max" in fc:
             entry["native_temperature"] = fc["temp_max"]
-        if "temp_min" in fc:
-            entry["native_templow"] = fc["temp_min"]
-        elif "templow" in fc:
-            entry["native_templow"] = fc["templow"]
+        if include_templow:
+            if "temp_min" in fc:
+                entry["native_templow"] = fc["temp_min"]
+            elif "templow" in fc:
+                entry["native_templow"] = fc["templow"]
         if "precipitation" in fc:
             entry["native_precipitation"] = fc["precipitation"]
         if "precip_probability" in fc:
@@ -358,17 +383,18 @@ class RainradarWeatherEntity(CoordinatorEntity, WeatherEntity):
                     cloud_cover=fc.get("cloud_cover"),
                     precipitation=fc.get("precipitation"),
                     temperature=fc.get("temperature"),
+                    is_daytime=effective_daytime,
                 )
             except (ValueError, TypeError):
                 pass
         elif "condition" not in entry:
             # Forecast entries without a weather code derive one from the
             # available quantities, so the weather entity still renders.
-            entry["condition"] = self._derive_condition(fc)
+            entry["condition"] = self._derive_condition(fc, is_daytime=effective_daytime)
         return entry
 
     @staticmethod
-    def _derive_condition(fc: dict) -> str | None:
+    def _derive_condition(fc: dict, *, is_daytime: bool = True) -> str | None:
         """Derive an HA condition from cloud / precipitation / temperature."""
         temp = fc.get("temperature")
         precip = fc.get("precipitation") or 0.0
@@ -384,15 +410,23 @@ class RainradarWeatherEntity(CoordinatorEntity, WeatherEntity):
                 return "cloudy"
             if cloud >= 37.5:
                 return "partlycloudy"
-            return "sunny"
+            return "sunny" if is_daytime else "clear-night"
         if temp is not None:
             return "partlycloudy"
         return None
 
-    def _fc_list(self, raw: list[dict], is_daytime: bool | None = None) -> list[Forecast]:
+    def _fc_list(
+        self,
+        raw: list[dict],
+        is_daytime: bool | None = None,
+        *,
+        include_templow: bool = True,
+    ) -> list[Forecast]:
         result = []
         for fc in raw:
-            entry = self._fc_to_forecast(fc, is_daytime)
+            entry = self._fc_to_forecast(
+                fc, is_daytime, include_templow=include_templow
+            )
             if entry:
                 result.append(entry)
         return result
@@ -420,7 +454,7 @@ class RainradarWeatherEntity(CoordinatorEntity, WeatherEntity):
         merged = self._merged_hourly()
         if merged:
             merged = self._attach_uv(merged)
-            return self._fc_list(merged)
+            return self._fc_list(merged, include_templow=False)
         return []
 
     def _attach_uv(self, entries: list[dict]) -> list[dict]:
@@ -516,8 +550,8 @@ class RainradarWeatherEntity(CoordinatorEntity, WeatherEntity):
 
     @staticmethod
     def _period_summary(hours: list[dict]) -> dict:
-        """Aggregate measured values; missing samples are never zeroes."""
-        result = dict(hours[0])
+        """Aggregate measured values and choose a representative weather code."""
+        result: dict[str, Any] = {"ts": hours[0]["ts"]}
         for field, key, aggregate in (
             ("temperature", "temp_min", min), ("temperature", "temperature", max),
             ("precipitation", "precipitation", sum), ("uv_index", "uv_index", max),
@@ -527,4 +561,31 @@ class RainradarWeatherEntity(CoordinatorEntity, WeatherEntity):
             values = [hour[field] for hour in hours if hour.get(field) is not None]
             if values:
                 result[key] = round(aggregate(values), 2)
+        for mean_field in ("cloud_cover", "humidity", "wind_direction"):
+            vals = [hour[mean_field] for hour in hours if hour.get(mean_field) is not None]
+            if vals:
+                result[mean_field] = round(sum(vals) / len(vals), 1)
+        best_rank = -1
+        best_hour: dict | None = None
+        for hour in hours:
+            if "weather_code" not in hour and "weather_code_om" not in hour:
+                continue
+            cond = resolve_condition(
+                dwd_ww=None,
+                mosmix_ww=hour.get("weather_code"),
+                openmeteo_wmo=hour.get("weather_code_om"),
+                cloud_cover=hour.get("cloud_cover"),
+                precipitation=hour.get("precipitation"),
+                temperature=hour.get("temperature"),
+                is_daytime=True,
+            )
+            rank = _CONDITION_SEVERITY.get(cond, 0)
+            if rank > best_rank:
+                best_rank = rank
+                best_hour = hour
+        if best_hour is not None:
+            if "weather_code" in best_hour:
+                result["weather_code"] = best_hour["weather_code"]
+            if "weather_code_om" in best_hour:
+                result["weather_code_om"] = best_hour["weather_code_om"]
         return result

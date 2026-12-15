@@ -2,7 +2,7 @@ import { LitElement, html, css, nothing } from "lit";
 import L from "leaflet";
 import DWD_RADAR_BANDS from "../../radar_bands.json";
 
-const CARD_VERSION = "0.9.1";
+const CARD_VERSION = "0.9.2";
 const OSM_URL = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
 const OSM_ATTR = "&copy; <a href='https://www.openstreetmap.org/copyright'>OpenStreetMap contributors</a>";
 
@@ -246,6 +246,135 @@ class RainradarCard extends LitElement {
       inset: 0;
       pointer-events: none;
       z-index: 1100;
+    }
+    .preview-placeholder {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      width: 100%;
+      height: 100%;
+      min-height: 300px;
+      color: var(--secondary-text-color, #666);
+      font-size: 14px;
+      font-family: var(--paper-font-body1_-_font-family);
+    }
+    .status-banner {
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      z-index: 2000;
+      background: rgba(20, 20, 20, 0.95);
+      color: #fff;
+      padding: 20px 26px;
+      border-radius: 12px;
+      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.5);
+      text-align: center;
+      max-width: 90%;
+      min-width: 240px;
+      pointer-events: auto;
+      font-family: var(--paper-font-body1_-_font-family, Roboto, sans-serif);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .status-icon {
+      font-size: 36px;
+      color: #03a9f4;
+      --mdc-icon-size: 36px;
+    }
+    .status-title {
+      font-size: 16px;
+      font-weight: 600;
+      margin-top: 10px;
+    }
+    .status-body {
+      font-size: 12px;
+      margin-top: 6px;
+      opacity: 0.9;
+      line-height: 1.4;
+    }
+    .status-meta {
+      font-size: 10px;
+      margin-top: 10px;
+      opacity: 0.6;
+    }
+    .map-actions {
+      position: absolute;
+      top: 8px;
+      right: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 0;
+      pointer-events: auto;
+      align-items: stretch;
+      background: rgba(20, 20, 20, 0.92);
+      border-radius: 10px;
+      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.5);
+      overflow: hidden;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      min-width: 38px;
+    }
+    .map-btn {
+      background: transparent;
+      border: none;
+      cursor: pointer;
+      padding: 8px 10px;
+      color: #fff;
+      font-size: 18px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      line-height: 1;
+    }
+    .map-btn-zoom {
+      padding: 7px 12px;
+      font-size: 16px;
+      font-weight: 700;
+      border-top: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .playback-bar {
+      position: absolute;
+      bottom: 16px;
+      left: 50%;
+      transform: translateX(-50%);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      background: rgba(20, 20, 20, 0.92);
+      padding: 6px 14px;
+      border-radius: 24px;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.5);
+      font-size: 13px;
+      pointer-events: auto;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .play-btn {
+      background: none;
+      border: none;
+      cursor: pointer;
+      padding: 4px 6px;
+      border-radius: 4px;
+      display: flex;
+      align-items: center;
+      color: #fff;
+      font-size: 16px;
+    }
+    .timeline-slider {
+      width: 100px;
+      height: 4px;
+      -webkit-appearance: none;
+      appearance: none;
+      background: rgba(255, 255, 255, 0.25);
+      border-radius: 2px;
+      outline: none;
+      cursor: pointer;
+    }
+    .time-label {
+      font-size: 12px;
+      font-weight: 600;
+      color: #fff;
+      min-width: 72px;
+      text-align: center;
+      font-variant-numeric: tabular-nums;
     }
   `;
 
@@ -655,11 +784,6 @@ class RainradarCard extends LitElement {
     }
   }
 
-  _loadLeafletCSS() {
-    // No-op: Leaflet's stylesheet cannot cross the Shadow DOM boundary.
-    // The critical rules are duplicated in `static styles` instead.
-  }
-
   connectedCallback() {
     super.connectedCallback();
     this._debug = _isDebugFromUrl();
@@ -806,38 +930,28 @@ class RainradarCard extends LitElement {
 
   render() {
     if (this._isPreview) {
-      return html`
-        <div
-          style="display:flex;align-items:center;justify-content:center;width:100%;height:100%;min-height:300px;color:var(--secondary-text-color,#666);font-size:14px;font-family:var(--paper-font-body1_-_font-family);"
-        >
-          Rainradar
-        </div>
-      `;
+      return html`<div class="preview-placeholder">Rainradar</div>`;
     }
     const maxIdx = Math.max(0, this._frames.length - 1);
     const sensorAttrs = this._getFramesAttributes() || {};
+    const playLabel = this._playing ? "Pause" : "Play";
 
     return html`
       <div id="map"></div>
 
       ${this._showingNoData
         ? html`
-            <div
-              style="position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);z-index:2000;background:rgba(20,20,20,0.95);color:#fff;padding:20px 26px;border-radius:12px;box-shadow:0 4px 16px rgba(0,0,0,0.5);text-align:center;max-width:90%;min-width:240px;pointer-events:auto;font-family:var(--paper-font-body1_-_font-family,Roboto,sans-serif);border:1px solid rgba(255,255,255,0.08);"
-            >
-              <ha-icon
-                icon="mdi:radar"
-                style="font-size:36px;color:#03a9f4;--mdc-icon-size:36px;"
-              ></ha-icon>
-              <div style="font-size:16px;font-weight:600;margin-top:10px;">
+            <div class="status-banner" role="status">
+              <ha-icon class="status-icon" icon="mdi:radar"></ha-icon>
+              <div class="status-title">
                 ${sensorAttrs.frame_error ? "Radar fetch failed" : "Loading radar frames…"}
               </div>
-              <div style="font-size:12px;margin-top:6px;opacity:0.9;line-height:1.4;">
+              <div class="status-body">
                 ${sensorAttrs.frame_error
                   ? sensorAttrs.frame_error
                   : "Prefetching DWD composite PNGs in the background. This usually takes < 60 s on first refresh."}
               </div>
-              <div style="font-size:10px;margin-top:10px;opacity:0.6;">
+              <div class="status-meta">
                 card v${CARD_VERSION} · last update ${sensorAttrs.last_update || "—"}
               </div>
             </div>
@@ -845,56 +959,58 @@ class RainradarCard extends LitElement {
         : nothing}
 
       <div class="controls">
-        <div
-          style="position:absolute;top:8px;right:8px;display:flex;flex-direction:column;gap:0;pointer-events:auto;align-items:stretch;background:rgba(20,20,20,0.92);border-radius:10px;box-shadow:0 2px 6px rgba(0,0,0,0.5);overflow:hidden;border:1px solid rgba(255,255,255,0.08);min-width:38px;"
-        >
+        <div class="map-actions">
           <button
-            style="background:transparent;border:none;cursor:pointer;padding:8px 10px;color:#fff;font-size:18px;display:flex;align-items:center;justify-content:center;line-height:1;"
+            type="button"
+            class="map-btn"
             @click=${this._recenter}
             title="Recenter to home"
+            aria-label="Recenter to home"
           >
             <ha-icon icon="mdi:crosshairs-gps"></ha-icon>
           </button>
           <button
-            style="background:transparent;border:none;cursor:pointer;padding:7px 12px;color:#fff;font-size:16px;font-weight:700;line-height:1;border-top:1px solid rgba(255,255,255,0.08);"
+            type="button"
+            class="map-btn map-btn-zoom"
             @click=${() => this._map?.zoomIn()}
             title="Zoom in"
+            aria-label="Zoom in"
           >
             +
           </button>
           <button
-            style="background:transparent;border:none;cursor:pointer;padding:7px 12px;color:#fff;font-size:16px;font-weight:700;line-height:1;border-top:1px solid rgba(255,255,255,0.08);"
+            type="button"
+            class="map-btn map-btn-zoom"
             @click=${() => this._map?.zoomOut()}
             title="Zoom out"
+            aria-label="Zoom out"
           >
             −
           </button>
         </div>
 
-        <div
-          style="position:absolute;bottom:16px;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:6px;background:rgba(20,20,20,0.92);padding:6px 14px;border-radius:24px;box-shadow:0 2px 8px rgba(0,0,0,0.5);font-size:13px;pointer-events:auto;border:1px solid rgba(255,255,255,0.08);"
-        >
+        <div class="playback-bar">
           <button
-            style="background:none;border:none;cursor:pointer;padding:4px 6px;border-radius:4px;display:flex;align-items:center;color:#fff;font-size:16px;"
+            type="button"
+            class="play-btn"
             @click=${this._togglePlay}
-            title=${this._playing ? "Pause" : "Play"}
+            title=${playLabel}
+            aria-label=${playLabel}
           >
             <ha-icon icon=${this._playing ? "mdi:pause" : "mdi:play"}></ha-icon>
           </button>
 
           <input
             type="range"
+            class="timeline-slider"
             min="0"
             max=${maxIdx}
             .value=${this._currentIndex}
             @input=${this._onSlider}
-            style="width:100px;height:4px;-webkit-appearance:none;background:rgba(255,255,255,0.25);border-radius:2px;outline:none;cursor:pointer;"
+            aria-label="Radar frame timeline"
           />
 
-          <span
-            style="font-size:12px;font-weight:600;color:#fff;min-width:72px;text-align:center;font-variant-numeric:tabular-nums;"
-            >${this._timeLabel}</span
-          >
+          <span class="time-label">${this._timeLabel}</span>
         </div>
       </div>
     `;
@@ -1110,6 +1226,7 @@ class RainradarCardEditor extends LitElement {
             }}
           ></ha-entity-picker>
           <button
+            type="button"
             class="add-btn"
             ?disabled=${!this._newEntity}
             @click=${this._addSelectedMarker}
@@ -1137,9 +1254,11 @@ class RainradarCardEditor extends LitElement {
                         title="Marker color"
                       />
                       <button
+                        type="button"
                         class="remove-btn"
                         @click=${() => this._removeMarker(idx)}
                         title="Remove marker"
+                        aria-label="Remove marker"
                       >
                         Remove
                       </button>

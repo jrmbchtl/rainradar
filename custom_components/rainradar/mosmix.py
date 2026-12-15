@@ -25,7 +25,7 @@ import zipfile
 
 import aiohttp
 
-from .const import DWD_MOSMIX_BASE, FORECAST_SCAN_INTERVAL
+from .const import DWD_MOSMIX_BASE, DWD_MOSMIX_L_SINGLE_BASE, FORECAST_SCAN_INTERVAL
 from .station_mapping import DWDStation
 
 _LOGGER = logging.getLogger(__name__)
@@ -74,6 +74,8 @@ _fetch_locks: WeakKeyDictionary[aiohttp.ClientSession, asyncio.Lock] = WeakKeyDi
 
 # {run_key: (cached_at_ts, _MosmixRun)} — memory-bounded, see _MosmixRun.
 _kml_cache: dict[str, tuple[float, _MosmixRun]] = {}
+# {station_id: (cached_at_ts, validators, finalized_series | None)} for ~18 KB single-station MOSMIX-L.
+_mosmix_l_cache: dict[str, tuple[float, dict[str, str], list[dict] | None]] = {}
 
 KML_PLACEMARK_TAG = "{http://www.opengis.net/kml/2.2}Placemark"
 KML_NAME_TAG = "{http://www.opengis.net/kml/2.2}name"
@@ -96,10 +98,17 @@ MOSMIX_ELEMENT_MAP: dict[str, tuple[str, float, float]] = {
     "TX": ("temp_max", 1.0, -273.15),
     "TN": ("temp_min", 1.0, -273.15),
     "Td": ("dew_point", 1.0, -273.15),
+    "T5cm": ("surface_temp_5cm", 1.0, -273.15),
+    "TG": ("min_surface_temp_12h", 1.0, -273.15),
     "PPPP": ("pressure", 0.01, 0.0),
     "FF": ("wind_speed", 3.6, 0.0),
     "DD": ("wind_direction", 1.0, 0.0),
     "FX1": ("wind_gust", 3.6, 0.0),
+    "FX3": ("wind_gust_3h", 3.6, 0.0),
+    "FXh": ("wind_gust_12h", 3.6, 0.0),
+    "FXh25": ("wind_gust_prob_25kt", 1.0, 0.0),
+    "FXh40": ("wind_gust_prob_40kt", 1.0, 0.0),
+    "FXh55": ("wind_gust_prob_55kt", 1.0, 0.0),
     "Neff": ("cloud_cover", 1.0, 0.0),
     "N": ("cloud_cover_fallback", 1.0, 0.0),
     "Nl": ("cloud_cover_low", 1.0, 0.0),
@@ -108,7 +117,19 @@ MOSMIX_ELEMENT_MAP: dict[str, tuple[str, float, float]] = {
     "RR1c": ("precip_rate", 1.0, 0.0),
     "RRS1c": ("precip_rate_strat", 1.0, 0.0),
     "RR3c": ("precip_rate_3h", 1.0, 0.0),
-    "Rd02": ("precip_probability", 1.0, 0.0),
+    # Rd02 is a 24 h (>0.2 mm) probability — never map it to 1 h precip_probability.
+    "Rd02": ("precip_probability_24h", 1.0, 0.0),
+    "R602": ("precip_prob_6h", 1.0, 0.0),
+    "R650": ("heavy_precip_prob_6h", 1.0, 0.0),
+    # True 1 h precipitation & hazard probabilities from single-station MOSMIX-L:
+    "R101": ("precip_probability_r101", 1.0, 0.0),
+    "wwP": ("precip_probability_wwp", 1.0, 0.0),
+    "wwT": ("thunderstorm_probability", 1.0, 0.0),
+    "wwF": ("freezing_rain_probability", 1.0, 0.0),
+    "wwS": ("solid_precip_probability", 1.0, 0.0),
+    "wwM": ("fog_probability", 1.0, 0.0),
+    "VV10": ("low_visibility_probability", 1.0, 0.0),
+    "DRR1": ("precip_duration_1h", 1 / 60, 0.0),
     "SunD1": ("sunshine_duration", 1 / 3600, 0.0),
     "Rad1h": ("solar_radiation_raw", 1 / 3.6, 0.0),
     "VV": ("visibility_raw", 0.001, 0.0),
@@ -221,6 +242,10 @@ def _evict_stale_cache(now_ts: float) -> None:
         ts, _run = _kml_cache[run_key]
         if (now_ts - ts) >= MOSMIX_CACHE_MAX_AGE:
             _kml_cache.pop(run_key, None)
+    for sid in list(_mosmix_l_cache.keys()):
+        ts, _val, _fc = _mosmix_l_cache[sid]
+        if (now_ts - ts) >= MOSMIX_CACHE_MAX_AGE:
+            _mosmix_l_cache.pop(sid, None)
 
 
 def _cache_run_key() -> str | None:
@@ -289,6 +314,14 @@ def _finalize_forecast(raw_fc: list[dict[str, float]], timesteps: list[float]) -
             entry["precipitation"] = stratiform
         if "precip_rate_3h" in entry:
             entry["precipitation_3h"] = entry.pop("precip_rate_3h")
+        r101 = entry.pop("precip_probability_r101", None)
+        wwp = entry.pop("precip_probability_wwp", None)
+        if r101 is not None:
+            entry["precip_probability"] = r101
+        elif wwp is not None:
+            entry["precip_probability"] = wwp
+        if "wind_gust" not in entry and "wind_gust_3h" in entry:
+            entry["wind_gust"] = entry["wind_gust_3h"]
         if "solar_radiation_raw" in entry:
             entry["solar_radiation"] = entry.pop("solar_radiation_raw")
         if "visibility_raw" in entry:
@@ -403,3 +436,85 @@ async def fetch_mosmix_forecast(
     """
     result = await fetch_mosmix_forecasts(session, {station_id})
     return result.get(station_id)
+
+
+async def fetch_mosmix_l_forecast(
+    session: aiohttp.ClientSession,
+    station_id: str,
+) -> list[dict] | None:
+    """Fetch single-station MOSMIX-L (~18 KB) for 1 h probabilities and extra fields."""
+    now_ts = time.time()
+    _evict_stale_cache(now_ts)
+    cached = _mosmix_l_cache.get(station_id)
+    if cached and (now_ts - cached[0]) < MOSMIX_UPDATE_INTERVAL:
+        return cached[2]
+    headers = cached[1] if cached else {}
+    url = f"{DWD_MOSMIX_L_SINGLE_BASE}/{station_id}/kml/MOSMIX_L_LATEST_{station_id}.kmz"
+    try:
+        async with asyncio.timeout(20), session.get(url, headers=headers) as resp:
+            if resp.status == 304 and cached:
+                _mosmix_l_cache[station_id] = (now_ts, cached[1], cached[2])
+                return cached[2]
+            if resp.status == 404:
+                _mosmix_l_cache[station_id] = (now_ts, {}, None)
+                return None
+            if resp.status != 200:
+                return cached[2] if cached else None
+            payload = await resp.read()
+            validators = {
+                request: resp.headers[response]
+                for request, response in (
+                    ("If-None-Match", "ETag"),
+                    ("If-Modified-Since", "Last-Modified"),
+                )
+                if response in resp.headers
+            }
+        run = await asyncio.to_thread(_read_kmz, payload, {station_id})
+    except (
+        TimeoutError,
+        aiohttp.ClientError,
+        zipfile.BadZipFile,
+        ET.ParseError,
+        ValueError,
+        OSError,
+    ) as exc:
+        _LOGGER.debug("MOSMIX-L fetch for %s failed: %s", station_id, exc)
+        return cached[2] if cached else None
+
+    raw = run.forecasts.get(station_id)
+    series = _finalize_forecast(raw, run.timesteps) if raw and run.timesteps else None
+    _mosmix_l_cache[station_id] = (now_ts, validators, series)
+    return series
+
+
+def merge_mosmix_series(
+    mosmix_s: list[dict], mosmix_l: list[dict] | None
+) -> list[dict]:
+    """Overlay single-station MOSMIX-L fields (e.g. 1 h probabilities) onto MOSMIX-S."""
+    if not mosmix_l:
+        return mosmix_s
+    if not mosmix_s:
+        return mosmix_l
+    l_by_ts = {entry["ts"]: entry for entry in mosmix_l if "ts" in entry}
+    merged: list[dict] = []
+    for entry in mosmix_s:
+        extra = l_by_ts.get(entry.get("ts"))
+        if extra:
+            # Hourly MOSMIX-S stays primary for core hourly variables while
+            # MOSMIX-L supplies 1 h probabilities and elements absent from S.
+            combined = {**extra, **entry}
+            for prob_key in (
+                "precip_probability",
+                "thunderstorm_probability",
+                "freezing_rain_probability",
+                "solid_precip_probability",
+                "low_visibility_probability",
+                "precip_duration_1h",
+                "min_surface_temp_12h",
+            ):
+                if prob_key in extra:
+                    combined[prob_key] = extra[prob_key]
+            merged.append(combined)
+        else:
+            merged.append(entry)
+    return merged

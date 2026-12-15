@@ -22,7 +22,11 @@ from .const import (
     AIR_QUALITY_SCAN_INTERVAL,
     ATTR_TEMPERATURE_FORECAST,
     CONF_ENABLE_AIR_QUALITY,
+    CONF_ENABLE_FIRE_DANGER,
     CONF_ENABLE_FORECAST,
+    CONF_ENABLE_PARTICULATES,
+    CONF_ENABLE_POLLEN,
+    CONF_ENABLE_THERMAL_STRESS,
     CONF_ENABLE_WARNINGS,
     CONF_SCAN_INTERVAL,
     DEFAULT_SCAN_INTERVAL,
@@ -31,13 +35,16 @@ from .const import (
     DWD_WMS_RADAR_LAYER,
     DWD_WMS_RADAR_STYLE,
     DWD_WMS_VERSION,
+    FIRE_DANGER_SCAN_INTERVAL,
     FRAME_INTERVAL_MIN,
     GERMANY_BBOX_LONLAT,
     NOWCAST_FRAMES,
     PAST_FRAMES,
+    POLLEN_SCAN_INTERVAL,
     RADAR_BBOX_MERCATOR,
     RADAR_IMG_HEIGHT,
     RADAR_IMG_WIDTH,
+    THERMAL_STRESS_SCAN_INTERVAL,
     WARNINGS_SCAN_INTERVAL,
     LocationSpec,
     frames_cache_dir,
@@ -47,11 +54,23 @@ from .const import (
     resolve_location_specs,
     safe_frame_filename,
 )
-from .mosmix import fetch_mosmix_run, fetch_mosmix_stations, next_mosmix_check
+from .dwd_extra import (
+    fetch_dwd_fire_danger,
+    fetch_dwd_pollen,
+    fetch_dwd_thermal_stress,
+)
+from .mosmix import (
+    fetch_mosmix_l_forecast,
+    fetch_mosmix_run,
+    fetch_mosmix_stations,
+    merge_mosmix_series,
+    next_mosmix_check,
+)
 from .openmeteo import fetch_openmeteo_air_quality
 from .station_mapping import DWDStation, find_nearest_stations
 from .warnings import (
     fetch_dwd_warnings,
+    format_warning_details,
     resolve_warnings_for_coordinates,
     warning_headline_from_warnings,
     warning_level_from_warnings,
@@ -66,6 +85,34 @@ AIR_QUALITY_FIELDS = (
     "pm10",
     "nitrogen_dioxide",
     "ozone",
+    "sulphur_dioxide",
+    "carbon_monoxide",
+    "ammonia",
+    "dust",
+    "aerosol_optical_depth",
+    "alder_pollen",
+    "birch_pollen",
+    "grass_pollen",
+    "mugwort_pollen",
+    "olive_pollen",
+    "ragweed_pollen",
+)
+
+MOSMIX_CURRENT_FIELDS = (
+    "surface_temp_5cm",
+    "min_surface_temp_12h",
+    "precip_probability",
+    "precip_prob_6h",
+    "heavy_precip_prob_6h",
+    "precip_duration_1h",
+    "thunderstorm_probability",
+    "freezing_rain_probability",
+    "solid_precip_probability",
+    "fog_probability",
+    "low_visibility_probability",
+    "wind_gust_prob_25kt",
+    "wind_gust_prob_40kt",
+    "wind_gust_prob_55kt",
 )
 
 
@@ -189,9 +236,17 @@ class RadarDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             hass, 1, f"{DOMAIN}_mosmix_{entry.entry_id}", private=True
         )
         self._cached_mosmix: dict[str, list[dict]] = {}
+        self._mosmix_station_by_location: dict[str, str] = {}
+        self._mosmix_l_by_location: dict[str, list[dict]] = {}
         self._mosmix_positions: dict[str, list[float]] = {}
         self._mosmix_checked_at = 0.0
         self._mosmix_hydrated = False
+        self._woodland_fire_stations: list[DWDStation] = []
+        self._grassland_fire_stations: list[DWDStation] = []
+        self._pollen_by_location: dict[str, dict[str, Any]] = {}
+        self._thermal_by_location: dict[str, dict[str, Any]] = {}
+        self._fire_by_location: dict[str, dict[str, Any]] = {}
+        self._extra_positions: dict[str, list[float]] = {}
 
     def _fetch_due(self, key: str, interval: int) -> bool:
         """Return True when ``key`` has not been refreshed for ``interval`` s."""
@@ -220,6 +275,11 @@ class RadarDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._mosmix_checked_at = checked
         self._cached_mosmix = forecasts
         self._mosmix_positions = positions
+        station_ids = stored.get("station_ids")
+        if isinstance(station_ids, dict):
+            self._mosmix_station_by_location = {
+                k: v for k, v in station_ids.items() if isinstance(v, str)
+            }
 
     async def _refresh_mosmix(self, locations: list[LocationSpec], now: float) -> bool:
         if not self.entry.options.get(CONF_ENABLE_FORECAST, True):
@@ -243,22 +303,56 @@ class RadarDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if issue < self._last_fetch.get("mosmix", 0):
             return False
         by_location = {}
+        station_ids: dict[str, str] = {}
         for key, group in candidates.items():
             for station_id in group:
                 if forecast := forecasts.get(station_id):
                     by_location[key] = forecast
+                    station_ids[key] = station_id
                     break
         self._last_fetch["mosmix"] = issue
         self._mosmix_checked_at = now
         self._cached_mosmix = by_location
+        self._mosmix_station_by_location = station_ids
         self._mosmix_positions = positions
         try:
             await self._mosmix_store.async_save({
-                "issue_time": issue, "checked_at": now, "positions": positions, "by_location": by_location,
+                "issue_time": issue,
+                "checked_at": now,
+                "positions": positions,
+                "by_location": by_location,
+                "station_ids": station_ids,
             })
         except Exception as exc:
             _LOGGER.debug("MOSMIX store save failed: %s", exc)
         return bool(by_location)
+
+    async def _refresh_mosmix_l(self, locations: list[LocationSpec]) -> None:
+        """Fetch ~18 KB single-station MOSMIX-L files for 1 h probabilities."""
+        if not self.entry.options.get(CONF_ENABLE_FORECAST, True):
+            return
+        if not self._mosmix_station_by_location:
+            return
+        wanted_sids = {
+            sid
+            for loc in locations
+            if (sid := self._mosmix_station_by_location.get(loc.loc_key))
+        }
+        if not wanted_sids:
+            return
+        fetched = await asyncio.gather(
+            *(fetch_mosmix_l_forecast(self._session, sid) for sid in wanted_sids),
+            return_exceptions=True,
+        )
+        by_sid = {
+            sid: res
+            for sid, res in zip(wanted_sids, fetched, strict=True)
+            if isinstance(res, list)
+        }
+        for loc in locations:
+            sid = self._mosmix_station_by_location.get(loc.loc_key)
+            if sid and sid in by_sid:
+                self._mosmix_l_by_location[loc.loc_key] = by_sid[sid]
 
     @property
     def _session(self) -> aiohttp.ClientSession:
@@ -496,6 +590,31 @@ class RadarDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 out[loc.loc_key] = hourly
         return out
 
+    def _shared_weather_aq(
+        self, loc: LocationSpec, prev_updated_at: float, now_ts: float
+    ) -> tuple[dict, float] | None:
+        """Reuse fresh AQ current piggybacked on WeatherDataCoordinator's UV fetch."""
+        runtime = getattr(self.entry, "runtime_data", None)
+        weather_coord = getattr(runtime, "weather_coordinator", None) if runtime else None
+        if weather_coord is None or not weather_coord.last_update_success or not weather_coord.data:
+            return None
+        wloc = weather_coord.data.get("locations", {}).get(loc.loc_key, {})
+        if (wloc.get("latitude"), wloc.get("longitude")) != (loc.latitude, loc.longitude):
+            return None
+        if wloc.get("stale"):
+            return None
+        aq_cur = wloc.get("air_quality_current")
+        fetched_at = wloc.get("aq_fetched_at")
+        if (
+            isinstance(aq_cur, dict)
+            and aq_cur
+            and isinstance(fetched_at, (int, float))
+            and now_ts - float(fetched_at) < AIR_QUALITY_SCAN_INTERVAL
+            and float(fetched_at) > prev_updated_at
+        ):
+            return aq_cur, float(fetched_at)
+        return None
+
     def _select_warnings(
         self, *, enabled: bool, due: bool, result: list[dict] | None
     ) -> list[dict] | None:
@@ -517,14 +636,24 @@ class RadarDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if not self._mosmix_hydrated:
                 await self._hydrate_mosmix()
 
-            enable_forecast = self.entry.options.get(CONF_ENABLE_FORECAST, True)
-            enable_warnings = self.entry.options.get(CONF_ENABLE_WARNINGS, True)
-            enable_air_quality = self.entry.options.get(
-                CONF_ENABLE_AIR_QUALITY, True
+            options = self.entry.options
+            enable_forecast = options.get(CONF_ENABLE_FORECAST, True)
+            enable_warnings = options.get(CONF_ENABLE_WARNINGS, True)
+            enable_air_quality = options.get(CONF_ENABLE_AIR_QUALITY, True)
+            enable_pollen = options.get(CONF_ENABLE_POLLEN, False)
+            enable_particulates = options.get(CONF_ENABLE_PARTICULATES, False)
+            enable_thermal_stress = options.get(CONF_ENABLE_THERMAL_STRESS, False)
+            enable_fire_danger = options.get(CONF_ENABLE_FIRE_DANGER, False)
+            need_openmeteo_aq = any(
+                (enable_air_quality, enable_particulates, enable_pollen)
             )
 
             prev_locations = old_data.get("locations") or {}
             now_ts = datetime.now(UTC).timestamp()
+            current_positions = {
+                loc.loc_key: [loc.latitude, loc.longitude] for loc in location_specs
+            }
+            positions_changed = current_positions != self._extra_positions
 
             warnings_due = enable_warnings and self._fetch_due("warnings", WARNINGS_SCAN_INTERVAL)
 
@@ -541,36 +670,99 @@ class RadarDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     self._warnings = warnings
                 return warnings
 
-            async def _fetch_aq(loc):
-                try:
-                    return loc.loc_key, await fetch_openmeteo_air_quality(
-                        self._session, loc.latitude, loc.longitude
-                    )
-                except Exception as exc:
-                    _LOGGER.debug("Air quality fetch failed for %s: %s", loc.name, exc)
-                    return loc.loc_key, None
-
             def _same_position(loc: LocationSpec) -> bool:
                 prev = prev_locations.get(loc.loc_key, {})
                 return [loc.latitude, loc.longitude] == prev.get("position")
 
+            async def _fetch_aq(loc: LocationSpec):
+                prev_at = (
+                    prev_locations.get(loc.loc_key, {}).get("aq_updated_at", 0.0)
+                    if _same_position(loc)
+                    else 0.0
+                )
+                if shared := self._shared_weather_aq(loc, prev_at, now_ts):
+                    return loc.loc_key, shared
+                try:
+                    payload = await fetch_openmeteo_air_quality(
+                        self._session, loc.latitude, loc.longitude
+                    )
+                    return loc.loc_key, (payload, now_ts) if payload else None
+                except Exception as exc:
+                    _LOGGER.debug("Air quality fetch failed for %s: %s", loc.name, exc)
+                    return loc.loc_key, None
+
             async def _try_air_quality():
-                if not enable_air_quality:
+                if not need_openmeteo_aq:
                     return {}
                 results = await asyncio.gather(
-                    *(_fetch_aq(loc) for loc in location_specs
-                      if not _same_position(loc) or now_ts - prev_locations[loc.loc_key].get("aq_updated_at", 0) >= AIR_QUALITY_SCAN_INTERVAL)
+                    *(
+                        _fetch_aq(loc)
+                        for loc in location_specs
+                        if not _same_position(loc)
+                        or now_ts - prev_locations[loc.loc_key].get("aq_updated_at", 0)
+                        >= AIR_QUALITY_SCAN_INTERVAL
+                    )
                 )
                 fresh = {key: value for key, value in results if value}
                 if fresh:
                     self._mark_fetched("air_quality")
                 return fresh
 
-            frame_urls, warnings_res, aq_by_location, mosmix_fresh, _ = await asyncio.gather(
-                self._fetch_radar_frames(), _try_warnings(), _try_air_quality(),
-                self._refresh_mosmix(location_specs, now_ts),
+            async def _try_pollen():
+                if not enable_pollen or not location_specs:
+                    return
+                if not positions_changed and not self._fetch_due("pollen", POLLEN_SCAN_INTERVAL):
+                    return
+                fresh = await fetch_dwd_pollen(self._session, location_specs)
+                if fresh:
+                    self._pollen_by_location = fresh
+                    self._mark_fetched("pollen")
+
+            async def _try_thermal():
+                if not enable_thermal_stress or not location_specs:
+                    return
+                if not positions_changed and not self._fetch_due(
+                    "thermal_stress", THERMAL_STRESS_SCAN_INTERVAL
+                ):
+                    return
+                fresh = await fetch_dwd_thermal_stress(self._session, location_specs)
+                if fresh:
+                    self._thermal_by_location = fresh
+                    self._mark_fetched("thermal_stress")
+
+            async def _try_fire():
+                if not enable_fire_danger or not location_specs:
+                    return
+                if not positions_changed and not self._fetch_due(
+                    "fire_danger", FIRE_DANGER_SCAN_INTERVAL
+                ):
+                    return
+                fresh = await fetch_dwd_fire_danger(
+                    self._session,
+                    location_specs,
+                    self._woodland_fire_stations,
+                    self._grassland_fire_stations,
+                )
+                if fresh:
+                    self._fire_by_location = fresh
+                    self._mark_fetched("fire_danger")
+
+            async def _refresh_all_mosmix() -> bool:
+                s_fresh = await self._refresh_mosmix(location_specs, now_ts)
+                await self._refresh_mosmix_l(location_specs)
+                return s_fresh
+
+            frame_urls, warnings_res, aq_by_location, mosmix_fresh, *_ = await asyncio.gather(
+                self._fetch_radar_frames(),
+                _try_warnings(),
+                _try_air_quality(),
+                _refresh_all_mosmix(),
+                _try_pollen(),
+                _try_thermal(),
+                _try_fire(),
                 self._evict_old_frames(),
             )
+            self._extra_positions = current_positions
             current_warnings = self._select_warnings(
                 enabled=enable_warnings,
                 due=warnings_due,
@@ -583,11 +775,21 @@ class RadarDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             }
             if enable_forecast:
                 current_hour = now_ts - now_ts % 3600
-                result["mosmix_by_location"] = {
-                    loc.loc_key: [fc for fc in self._cached_mosmix[loc.loc_key] if fc["ts"] >= current_hour]
-                    for loc in location_specs if loc.loc_key in self._cached_mosmix
-                    and self._mosmix_positions.get(loc.loc_key) == [loc.latitude, loc.longitude]
-                }
+                mosmix_out: dict[str, list[dict]] = {}
+                for loc in location_specs:
+                    if (
+                        loc.loc_key in self._cached_mosmix
+                        and self._mosmix_positions.get(loc.loc_key)
+                        == [loc.latitude, loc.longitude]
+                    ):
+                        combined = merge_mosmix_series(
+                            self._cached_mosmix[loc.loc_key],
+                            self._mosmix_l_by_location.get(loc.loc_key),
+                        )
+                        mosmix_out[loc.loc_key] = [
+                            fc for fc in combined if fc["ts"] >= current_hour
+                        ]
+                result["mosmix_by_location"] = mosmix_out
 
             weather_hourly = self._weather_hourly_by_location(location_specs) if enable_forecast else {}
 
@@ -612,15 +814,24 @@ class RadarDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     sampled = await asyncio.to_thread(_sample_frames, frame_paths, points)
 
             radar_locations: dict[str, dict] = {}
+            mosmix_by_loc = result.get("mosmix_by_location") or {}
             for loc in location_specs:
                 loc_data: dict[str, Any] = {"position": [loc.latitude, loc.longitude]}
                 prev = prev_locations.get(loc.loc_key, {}) if _same_position(loc) else {}
-                if enable_air_quality:
-                    if fresh := aq_by_location.get(loc.loc_key):
-                        loc_data.update(fresh)
-                        loc_data["aq_updated_at"] = now_ts
+                if need_openmeteo_aq:
+                    if fresh_pair := aq_by_location.get(loc.loc_key):
+                        fresh_payload, fetched_ts = fresh_pair
+                        loc_data.update(fresh_payload)
+                        loc_data["aq_updated_at"] = fetched_ts
                     elif now_ts - prev.get("aq_updated_at", 0) < AIR_QUALITY_SCAN_INTERVAL:
                         loc_data.update({key: prev[key] for key in (*AIR_QUALITY_FIELDS, "aq_updated_at") if key in prev})
+
+                if enable_pollen and (pollen_info := self._pollen_by_location.get(loc.loc_key)):
+                    loc_data.update(pollen_info)
+                if enable_thermal_stress and (thermal_info := self._thermal_by_location.get(loc.loc_key)):
+                    loc_data.update(thermal_info)
+                if enable_fire_danger and (fire_info := self._fire_by_location.get(loc.loc_key)):
+                    loc_data.update(fire_info)
 
                 if isinstance(current_warnings, list):
                     matching = resolve_warnings_for_coordinates(current_warnings, loc.latitude, loc.longitude)
@@ -629,6 +840,18 @@ class RadarDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     if headline:
                         loc_data["warning_headline"] = headline
                     loc_data["warning_count"] = len(matching)
+                    if matching:
+                        details = format_warning_details(matching)
+                        if details:
+                            loc_data["warnings"] = details
+                            loc_data["warning_top"] = details[0]
+
+                if enable_forecast and (mos_series := mosmix_by_loc.get(loc.loc_key)):
+                    nearest_mos = min(mos_series, key=lambda fc: abs(fc["ts"] - now_ts))
+                    if abs(nearest_mos["ts"] - now_ts) <= 3 * 3600:
+                        for m_key in MOSMIX_CURRENT_FIELDS:
+                            if nearest_mos.get(m_key) is not None:
+                                loc_data[m_key] = nearest_mos[m_key]
 
                 # Rain slots + rain_2h_total from the shared frame samples.
                 pixels = sampled.get(loc.loc_key)
@@ -642,29 +865,39 @@ class RadarDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     loc_data["rain_slots"] = None
                     loc_data["rain_2h_total"] = None
 
-                # 4 h temperature forecast from the fast coordinator's hourly
-                # data — no second Open-Meteo request, all locations covered.
-                if enable_forecast and loc.loc_key in weather_hourly:
-                    temps = [
-                        {"ts": hour["ts"], "temperature": hour["temperature"]}
-                        for hour in weather_hourly[loc.loc_key]
-                        if hour.get("ts") is not None
-                        and hour.get("temperature") is not None
-                    ]
-                    forecast = self._interpolate_hourly_to_4h(temps, now_ts)
-                    if forecast:
-                        loc_data[ATTR_TEMPERATURE_FORECAST] = forecast
+                # 4 h temperature forecast: overlay station-calibrated MOSMIX temperatures
+                # over the fast coordinator's hourly series when available.
+                if enable_forecast:
+                    hourly_by_ts: dict[float, float] = {}
+                    for hour in weather_hourly.get(loc.loc_key, []):
+                        if hour.get("ts") is not None and hour.get("temperature") is not None:
+                            hourly_by_ts[float(hour["ts"])] = float(hour["temperature"])
+                    for mos_hour in mosmix_by_loc.get(loc.loc_key, []):
+                        if mos_hour.get("ts") is not None and mos_hour.get("temperature") is not None:
+                            hourly_by_ts[float(mos_hour["ts"])] = float(mos_hour["temperature"])
+                    if hourly_by_ts:
+                        temps = [
+                            {"ts": ts_val, "temperature": temp_val}
+                            for ts_val, temp_val in sorted(hourly_by_ts.items())
+                        ]
+                        forecast = self._interpolate_hourly_to_4h(temps, now_ts)
+                        if forecast:
+                            loc_data[ATTR_TEMPERATURE_FORECAST] = forecast
 
                 radar_locations[loc.loc_key] = loc_data
 
-            # A WMS outage must not hide warnings or air quality still within
-            # their own refresh intervals. Keep the sources' actual timestamps.
+            # A WMS outage must not hide warnings, air quality, or DWD health/fire
+            # feeds still within their own refresh intervals.
             if self._last_frame_error and not any(frame_urls.values()) and current_warnings is None:
                 aq_current = any("aq_updated_at" in loc for loc in radar_locations.values())
                 mosmix_current = any(result.get("mosmix_by_location", {}).values()) and (
                     mosmix_fresh or now_ts < next_mosmix_check(self._last_fetch["mosmix"], self._mosmix_checked_at)
                 )
-                if not aq_current and not mosmix_current:
+                extra_current = any(
+                    any(k in loc for k in ("pollen_risk", "thermal_stress", "forest_fire_danger", "grassland_fire_danger"))
+                    for loc in radar_locations.values()
+                )
+                if not aq_current and not mosmix_current and not extra_current:
                     raise UpdateFailed(f"No fresh radar data: {self._last_frame_error}")
 
             result["locations"] = radar_locations

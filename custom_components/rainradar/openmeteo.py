@@ -7,9 +7,53 @@ import logging
 import aiohttp
 from homeassistant.util import dt as dt_util
 
-from .const import OPEN_METEO_AIR_QUALITY_BASE, OPEN_METEO_BASE
+from .const import (
+    OPEN_METEO_AIR_QUALITY_BASE,
+    OPEN_METEO_BASE,
+    OPEN_METEO_DWD_ICON_BASE,
+)
 
 _LOGGER = logging.getLogger(__name__)
+
+AIR_QUALITY_CURRENT_PARAMS = (
+    "european_aqi,us_aqi,pm2_5,pm10,nitrogen_dioxide,ozone,"
+    "sulphur_dioxide,carbon_monoxide,ammonia,dust,aerosol_optical_depth,"
+    "alder_pollen,birch_pollen,grass_pollen,mugwort_pollen,olive_pollen,ragweed_pollen"
+)
+
+_AQ_CURRENT_FIELD_MAP: dict[str, tuple[str, int]] = {
+    "european_aqi": ("aqi_european", 1),
+    "us_aqi": ("aqi_us", 1),
+    "pm2_5": ("pm2_5", 1),
+    "pm10": ("pm10", 1),
+    "nitrogen_dioxide": ("nitrogen_dioxide", 1),
+    "ozone": ("ozone", 1),
+    "sulphur_dioxide": ("sulphur_dioxide", 1),
+    "carbon_monoxide": ("carbon_monoxide", 1),
+    "ammonia": ("ammonia", 1),
+    "dust": ("dust", 1),
+    "aerosol_optical_depth": ("aerosol_optical_depth", 2),
+    "alder_pollen": ("alder_pollen", 1),
+    "birch_pollen": ("birch_pollen", 1),
+    "grass_pollen": ("grass_pollen", 1),
+    "mugwort_pollen": ("mugwort_pollen", 1),
+    "olive_pollen": ("olive_pollen", 1),
+    "ragweed_pollen": ("ragweed_pollen", 1),
+}
+
+
+def _parse_air_quality_current(current: dict | None) -> dict:
+    if not isinstance(current, dict) or not current:
+        return {}
+    result: dict = {}
+    for src_key, (dst_key, decimals) in _AQ_CURRENT_FIELD_MAP.items():
+        val = current.get(src_key)
+        if val is not None:
+            try:
+                result[dst_key] = round(float(val), decimals)
+            except (ValueError, TypeError):
+                pass
+    return result
 
 
 async def fetch_openmeteo_weather(
@@ -132,6 +176,8 @@ async def fetch_openmeteo_weather(
                         val = arr[i]
                         if val is not None:
                             entry[dst_key] = float(val)
+                if "snow_rate" in entry:
+                    entry["snow_rate"] = round(entry["snow_rate"] * 10, 1)  # cm/h → mm/h
                 if "sunshine_duration" in entry:
                     entry["sunshine_duration"] = round(entry["sunshine_duration"] / 3600, 2)
                 if "visibility" in entry:
@@ -235,6 +281,7 @@ async def fetch_openmeteo_uv(
     try:
         url = (
             f"{OPEN_METEO_AIR_QUALITY_BASE}?latitude={lat}&longitude={lon}"
+            f"&current={AIR_QUALITY_CURRENT_PARAMS}"
             f"&hourly=uv_index,uv_index_clear_sky"
             "&timezone=auto&timeformat=unixtime&forecast_days=5"
         )
@@ -269,7 +316,10 @@ async def fetch_openmeteo_uv(
             return None
 
         zone = await dt_util.async_get_time_zone(data.get("timezone", "Europe/Berlin")) or UTC
-        return uv_at_time(series, zone)
+        out = uv_at_time(series, zone)
+        if aq_current := _parse_air_quality_current(data.get("current")):
+            out["air_quality_current"] = aq_current
+        return out
 
     except TimeoutError:
         _LOGGER.debug("Open-Meteo UV fetch timeout")
@@ -284,15 +334,11 @@ async def fetch_openmeteo_air_quality(
     lat: float,
     lon: float,
 ) -> dict | None:
-    """Fetch air quality data from Open-Meteo Air Quality API.
-
-    Returns dict with keys ``aqi_european``, ``aqi_us``, ``pm2_5``,
-    ``pm10``, ``nitrogen_dioxide``, or None on failure.
-    """
+    """Fetch current air quality, particulates, and CAMS pollen from Open-Meteo."""
     try:
         url = (
             f"{OPEN_METEO_AIR_QUALITY_BASE}?latitude={lat}&longitude={lon}"
-            f"&current=european_aqi,us_aqi,pm2_5,pm10,nitrogen_dioxide,ozone"
+            f"&current={AIR_QUALITY_CURRENT_PARAMS}"
         )
         async with asyncio.timeout(15):
             async with session.get(url) as resp:
@@ -301,26 +347,7 @@ async def fetch_openmeteo_air_quality(
                     return None
                 data = await resp.json()
 
-        current = data.get("current", {})
-        if not current:
-            return None
-
-        result: dict = {}
-        field_map = {
-            "european_aqi": "aqi_european",
-            "us_aqi": "aqi_us",
-            "pm2_5": "pm2_5",
-            "pm10": "pm10",
-            "nitrogen_dioxide": "nitrogen_dioxide",
-            "ozone": "ozone",
-        }
-        for src_key, dst_key in field_map.items():
-            val = current.get(src_key)
-            if val is not None:
-                try:
-                    result[dst_key] = round(float(val), 1)
-                except (ValueError, TypeError):
-                    pass
+        result = _parse_air_quality_current(data.get("current"))
         return result if result else None
 
     except TimeoutError:
@@ -328,5 +355,77 @@ async def fetch_openmeteo_air_quality(
         return None
     except Exception as exc:
         _LOGGER.debug("Open-Meteo AQ fetch error: %s", exc)
+        return None
+
+
+async def fetch_openmeteo_dwd_icon(
+    session: aiohttp.ClientSession,
+    lat: float,
+    lon: float,
+) -> dict | None:
+    """Fetch 2 km DWD ICON-D2 15-min solar irradiance and convective metrics."""
+    try:
+        params = (
+            "shortwave_radiation,direct_normal_irradiance,diffuse_radiation,"
+            "precipitation,snowfall,cape,lightning_potential,freezing_level_height"
+        )
+        url = (
+            f"{OPEN_METEO_DWD_ICON_BASE}?latitude={lat}&longitude={lon}"
+            f"&minutely_15={params}"
+            "&timezone=auto&timeformat=unixtime&forecast_minutely_15=16"
+        )
+        async with asyncio.timeout(15):
+            async with session.get(url) as resp:
+                if resp.status != 200:
+                    _LOGGER.debug("Open-Meteo DWD ICON fetch failed: HTTP %s", resp.status)
+                    return None
+                data = await resp.json()
+
+        m15 = data.get("minutely_15") or {}
+        times = m15.get("time") or []
+        if not times:
+            return None
+
+        field_specs = (
+            ("shortwave_radiation", "solar_radiation", 1.0),
+            ("direct_normal_irradiance", "direct_normal_irradiance", 1.0),
+            ("diffuse_radiation", "diffuse_radiation", 1.0),
+            # 15-min precipitation sum (mm) -> hourly rate (mm/h)
+            ("precipitation", "precipitation_icon", 4.0),
+            # 15-min snowfall sum (cm) -> hourly rate (mm/h)
+            ("snowfall", "snow_rate_icon", 40.0),
+            ("cape", "cape", 1.0),
+            ("lightning_potential", "lightning_potential", 1.0),
+            ("freezing_level_height", "freezing_level_height", 1.0),
+        )
+
+        series: list[dict] = []
+        for i, ts in enumerate(times):
+            if not isinstance(ts, (int, float)):
+                continue
+            sample: dict = {"ts": ts}
+            for src_key, dst_key, scale in field_specs:
+                arr = m15.get(src_key)
+                if arr and i < len(arr) and arr[i] is not None:
+                    sample[dst_key] = round(float(arr[i]) * scale, 1)
+            if len(sample) > 1:
+                series.append(sample)
+
+        if not series:
+            return None
+
+        now_ts = datetime.now(UTC).timestamp()
+        nearest = min(series, key=lambda s: abs(s["ts"] - now_ts))
+        result: dict = {"icon_minutely_15": series}
+        if abs(nearest["ts"] - now_ts) <= 30 * 60:
+            for key, val in nearest.items():
+                if key != "ts":
+                    result[key] = val
+        return result
+    except TimeoutError:
+        _LOGGER.debug("Open-Meteo DWD ICON fetch timeout")
+        return None
+    except Exception as exc:
+        _LOGGER.debug("Open-Meteo DWD ICON fetch error: %s", exc)
         return None
 

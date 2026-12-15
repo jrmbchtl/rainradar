@@ -12,7 +12,11 @@ from .const import (
     CONF_DEVICE_TRACKER,
     CONF_DEVICE_TRACKERS,
     CONF_ENABLE_AIR_QUALITY,
+    CONF_ENABLE_FIRE_DANGER,
     CONF_ENABLE_FORECAST,
+    CONF_ENABLE_PARTICULATES,
+    CONF_ENABLE_POLLEN,
+    CONF_ENABLE_THERMAL_STRESS,
     CONF_ENABLE_UV,
     CONF_ENABLE_WARNINGS,
     CONF_LOCATIONS,
@@ -23,12 +27,17 @@ from .const import (
     normalize_entity_list,
 )
 
-ENABLE_TOGGLE_KEYS = (
-    CONF_ENABLE_FORECAST,
-    CONF_ENABLE_UV,
-    CONF_ENABLE_WARNINGS,
-    CONF_ENABLE_AIR_QUALITY,
-)
+TOGGLE_DEFAULTS: dict[str, bool] = {
+    CONF_ENABLE_FORECAST: True,
+    CONF_ENABLE_UV: True,
+    CONF_ENABLE_WARNINGS: True,
+    CONF_ENABLE_AIR_QUALITY: True,
+    CONF_ENABLE_POLLEN: False,
+    CONF_ENABLE_PARTICULATES: False,
+    CONF_ENABLE_THERMAL_STRESS: False,
+    CONF_ENABLE_FIRE_DANGER: False,
+}
+ENABLE_TOGGLE_KEYS = tuple(TOGGLE_DEFAULTS)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -53,21 +62,12 @@ def _build_schema(
             vol.Optional(
                 CONF_SCAN_INTERVAL, default=scan_interval
             ): vol.All(vol.Coerce(int), vol.Range(min=60, max=3600)),
-            vol.Optional(
-                CONF_ENABLE_FORECAST,
-                default=toggles.get(CONF_ENABLE_FORECAST, True),
-            ): selector.BooleanSelector(),
-            vol.Optional(
-                CONF_ENABLE_UV, default=toggles.get(CONF_ENABLE_UV, True)
-            ): selector.BooleanSelector(),
-            vol.Optional(
-                CONF_ENABLE_WARNINGS,
-                default=toggles.get(CONF_ENABLE_WARNINGS, True),
-            ): selector.BooleanSelector(),
-            vol.Optional(
-                CONF_ENABLE_AIR_QUALITY,
-                default=toggles.get(CONF_ENABLE_AIR_QUALITY, True),
-            ): selector.BooleanSelector(),
+            **{
+                vol.Optional(
+                    key, default=toggles.get(key, default_val)
+                ): selector.BooleanSelector()
+                for key, default_val in TOGGLE_DEFAULTS.items()
+            },
         }
     )
 
@@ -84,7 +84,10 @@ def _result_options(
         # Legacy single-tracker mirror kept for older card versions.
         CONF_DEVICE_TRACKER: device_trackers[0] if device_trackers else None,
         CONF_SCAN_INTERVAL: user_input.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL),
-        **{key: bool(user_input.get(key, True)) for key in ENABLE_TOGGLE_KEYS},
+        **{
+            key: bool(user_input.get(key, default_val))
+            for key, default_val in TOGGLE_DEFAULTS.items()
+        },
     }
 
 
@@ -164,7 +167,10 @@ class RainradarOptionsFlow(config_entries.OptionsFlow):
             device_trackers = normalize_entity_list(entry.options.get(CONF_DEVICE_TRACKER))
 
         scan_interval = entry.options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)
-        toggles = {key: entry.options.get(key, True) for key in ENABLE_TOGGLE_KEYS}
+        toggles = {
+            key: entry.options.get(key, default_val)
+            for key, default_val in TOGGLE_DEFAULTS.items()
+        }
 
         errors: dict[str, str] = {}
         if user_input is not None:

@@ -33,7 +33,17 @@ async def async_get_config_entry_diagnostics(
             "forecast_locations": len(radar_data.get("mosmix_by_location", {})),
             "last_update": radar_data.get("last_update"),
             "last_update_success": radar_coordinator.last_update_success if radar_coordinator else None,
-            "source_updates": {key: radar_data.get("source_updates", {}).get(key)
-                               for key in ("radar", "mosmix", "warnings", "air_quality")},
+            "source_updates": {
+                key: radar_data.get("source_updates", {}).get(key)
+                for key in (
+                    "radar",
+                    "mosmix",
+                    "warnings",
+                    "air_quality",
+                    "pollen",
+                    "thermal_stress",
+                    "fire_danger",
+                )
+            },
         },
     }

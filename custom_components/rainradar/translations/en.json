@@ -8,10 +8,14 @@
           "zones": "Zones",
           "device_trackers": "Device trackers",
           "scan_interval": "Update interval (seconds)",
-          "enable_forecast": "Enable MOSMIX-S forecast (hourly)",
-          "enable_uv": "Enable UV index (Open-Meteo)",
+          "enable_forecast": "Enable DWD MOSMIX & ICON forecast",
+          "enable_uv": "Enable UV index (Open-Meteo CAMS)",
           "enable_warnings": "Enable DWD severe weather warnings",
-          "enable_air_quality": "Enable air quality (Open-Meteo)"
+          "enable_air_quality": "Enable air quality index & ozone (Open-Meteo)",
+          "enable_pollen": "Enable pollen forecast & CAMS pollen concentrations",
+          "enable_particulates": "Enable particulate matter & trace gases (PM2.5, PM10, NO2, SO2, CO, NH3, dust)",
+          "enable_thermal_stress": "Enable DWD thermal stress & biowetter",
+          "enable_fire_danger": "Enable DWD forest & grassland fire danger indices"
         }
       }
     },
@@ -30,15 +34,273 @@
           "zones": "Zones",
           "device_trackers": "Device trackers",
           "scan_interval": "Update interval (seconds)",
-          "enable_forecast": "Enable MOSMIX-S forecast (hourly)",
-          "enable_uv": "Enable UV index (Open-Meteo)",
+          "enable_forecast": "Enable DWD MOSMIX & ICON forecast",
+          "enable_uv": "Enable UV index (Open-Meteo CAMS)",
           "enable_warnings": "Enable DWD severe weather warnings",
-          "enable_air_quality": "Enable air quality (Open-Meteo)"
+          "enable_air_quality": "Enable air quality index & ozone (Open-Meteo)",
+          "enable_pollen": "Enable pollen forecast & CAMS pollen concentrations",
+          "enable_particulates": "Enable particulate matter & trace gases (PM2.5, PM10, NO2, SO2, CO, NH3, dust)",
+          "enable_thermal_stress": "Enable DWD thermal stress & biowetter",
+          "enable_fire_danger": "Enable DWD forest & grassland fire danger indices"
         }
       }
     },
     "error": {
       "no_locations": "Select at least one zone or device tracker."
+    }
+  },
+  "entity": {
+    "sensor": {
+      "radar_frames": {
+        "name": "Radar frames"
+      },
+      "stations": {
+        "name": "Stations"
+      },
+      "weather_health": {
+        "name": "Weather health",
+        "state": {
+          "on": "OK",
+          "off": "Problem"
+        }
+      },
+      "radar_health": {
+        "name": "Radar health",
+        "state": {
+          "on": "OK",
+          "off": "Problem"
+        }
+      },
+      "temperature": {
+        "name": "Temperature"
+      },
+      "humidity": {
+        "name": "Humidity"
+      },
+      "wind_speed": {
+        "name": "Wind speed"
+      },
+      "wind_direction": {
+        "name": "Wind direction"
+      },
+      "condition": {
+        "name": "Condition",
+        "state": {
+          "clear-night": "Clear, night",
+          "cloudy": "Cloudy",
+          "exceptional": "Exceptional",
+          "fog": "Fog",
+          "hail": "Hail",
+          "lightning": "Lightning",
+          "lightning-rainy": "Lightning, rainy",
+          "partlycloudy": "Partly cloudy",
+          "pouring": "Pouring",
+          "rainy": "Rainy",
+          "snowy": "Snowy",
+          "snowy-rainy": "Snowy, rainy",
+          "sunny": "Sunny",
+          "windy": "Windy",
+          "windy-variant": "Windy, cloudy"
+        }
+      },
+      "pressure": {
+        "name": "Pressure"
+      },
+      "dew_point": {
+        "name": "Dew point"
+      },
+      "cloud_cover": {
+        "name": "Cloud cover"
+      },
+      "wind_gust": {
+        "name": "Wind gust"
+      },
+      "precipitation": {
+        "name": "Precipitation"
+      },
+      "precip_probability": {
+        "name": "Precipitation probability"
+      },
+      "rain_rate": {
+        "name": "Rain rate"
+      },
+      "snow_rate": {
+        "name": "Snow rate"
+      },
+      "fresh_snow": {
+        "name": "Fresh snow"
+      },
+      "snow_depth": {
+        "name": "Snow depth"
+      },
+      "rain_24h": {
+        "name": "Rain last 24 h"
+      },
+      "snow_24h": {
+        "name": "Snow last 24 h"
+      },
+      "solar_radiation": {
+        "name": "Solar radiation"
+      },
+      "direct_normal_irradiance": {
+        "name": "Direct normal irradiance"
+      },
+      "sunshine_duration": {
+        "name": "Sunshine duration"
+      },
+      "visibility": {
+        "name": "Visibility"
+      },
+      "weather_code": {
+        "name": "Weather code"
+      },
+      "weather_code_text": {
+        "name": "Weather description"
+      },
+      "apparent_temperature": {
+        "name": "Apparent temperature"
+      },
+      "surface_temp_5cm": {
+        "name": "Surface temperature (5 cm)"
+      },
+      "thunderstorm_probability": {
+        "name": "Thunderstorm probability"
+      },
+      "freezing_rain_probability": {
+        "name": "Freezing rain probability"
+      },
+      "fog_probability": {
+        "name": "Fog probability"
+      },
+      "cape": {
+        "name": "Convective available potential energy"
+      },
+      "freezing_level_height": {
+        "name": "Freezing level height"
+      },
+      "uv_index": {
+        "name": "UV index"
+      },
+      "uv_index_max": {
+        "name": "UV index max"
+      },
+      "uv_index_clear_sky": {
+        "name": "UV index clear sky"
+      },
+      "uv_index_clear_sky_max": {
+        "name": "UV index clear sky max"
+      },
+      "rain_2h_total": {
+        "name": "Rain next 2 h"
+      },
+      "rain_slots": {
+        "name": "Rain slots"
+      },
+      "temperature_forecast_4h": {
+        "name": "Temperature forecast (4 h)"
+      },
+      "warning_level": {
+        "name": "Warning level"
+      },
+      "warning_headline": {
+        "name": "Warning headline"
+      },
+      "warning_count": {
+        "name": "Warning count"
+      },
+      "ozone": {
+        "name": "Ozone"
+      },
+      "air_quality": {
+        "name": "Air quality"
+      },
+      "pm2_5": {
+        "name": "PM2.5"
+      },
+      "pm10": {
+        "name": "PM10"
+      },
+      "nitrogen_dioxide": {
+        "name": "Nitrogen dioxide"
+      },
+      "sulphur_dioxide": {
+        "name": "Sulphur dioxide"
+      },
+      "carbon_monoxide": {
+        "name": "Carbon monoxide"
+      },
+      "ammonia": {
+        "name": "Ammonia"
+      },
+      "dust": {
+        "name": "Dust"
+      },
+      "aerosol_optical_depth": {
+        "name": "Aerosol optical depth"
+      },
+      "pollen_risk": {
+        "name": "Pollen risk",
+        "state": {
+          "none": "None",
+          "low": "Low",
+          "low_moderate": "Low to moderate",
+          "moderate": "Moderate",
+          "moderate_high": "Moderate to high",
+          "high": "High"
+        }
+      },
+      "alder_pollen": {
+        "name": "Alder pollen"
+      },
+      "birch_pollen": {
+        "name": "Birch pollen"
+      },
+      "grass_pollen": {
+        "name": "Grass pollen"
+      },
+      "mugwort_pollen": {
+        "name": "Mugwort pollen"
+      },
+      "olive_pollen": {
+        "name": "Olive pollen"
+      },
+      "ragweed_pollen": {
+        "name": "Ragweed pollen"
+      },
+      "thermal_stress": {
+        "name": "Thermal stress",
+        "state": {
+          "none": "No stress",
+          "slight": "Slight heat stress",
+          "moderate": "Moderate heat stress",
+          "strong": "Strong heat stress",
+          "extreme": "Extreme heat stress"
+        }
+      },
+      "forest_fire_danger": {
+        "name": "Forest fire danger"
+      },
+      "grassland_fire_danger": {
+        "name": "Grassland fire danger"
+      },
+      "soil_temp_2cm": {
+        "name": "Soil temperature 2 cm"
+      },
+      "soil_temp_5cm": {
+        "name": "Soil temperature 5 cm"
+      },
+      "soil_temp_10cm": {
+        "name": "Soil temperature 10 cm"
+      },
+      "station_name": {
+        "name": "Station name"
+      },
+      "station_id": {
+        "name": "Station ID"
+      },
+      "station_distance": {
+        "name": "Station distance"
+      }
     }
   }
 }

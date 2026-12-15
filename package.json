@@ -1,6 +1,6 @@
 {
   "name": "rainradar-card",
-  "version": "0.9.1",
+  "version": "0.9.2",
   "description": "Rainradar HomeAssistant integration frontend card",
   "private": true,
   "type": "module",

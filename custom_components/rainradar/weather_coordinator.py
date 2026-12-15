@@ -20,6 +20,7 @@ from .const import (
     CDC_10MIN_PRODUCTS,
     CDC_DAILY_PRODUCTS,
     CDC_HOURLY_PRODUCTS,
+    CONF_ENABLE_FORECAST,
     CONF_ENABLE_UV,
     CONF_SCAN_INTERVAL,
     DAILY_OBS_SCAN_INTERVAL,
@@ -28,16 +29,23 @@ from .const import (
     DWD_CDC_10MIN,
     DWD_CDC_DAILY,
     DWD_CDC_HOURLY,
+    DWD_ICON_SCAN_INTERVAL,
     HOURLY_OBS_SCAN_INTERVAL,
     OPEN_METEO_CODE_TEXT,
     UV_SCAN_INTERVAL,
     WW_CODE_TO_TEXT,
     CDCProduct,
     apparent_temperature,
+    is_daytime_at,
     resolve_condition,
     resolve_location_specs,
 )
-from .openmeteo import fetch_openmeteo_uv, fetch_openmeteo_weather, uv_at_time
+from .openmeteo import (
+    fetch_openmeteo_dwd_icon,
+    fetch_openmeteo_uv,
+    fetch_openmeteo_weather,
+    uv_at_time,
+)
 from .station_mapping import DWDStation, fetch_stations, find_nearest_stations
 
 _LOGGER = logging.getLogger(__name__)
@@ -81,6 +89,7 @@ class WeatherDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # CAMS UV comes from Open-Meteo's air-quality endpoint, which updates
         # a few times per day; no need to re-request it on every 10-min tick.
         self._uv_cache: dict[str, _UVCacheEntry] = {}
+        self._icon_cache: dict[str, _UVCacheEntry] = {}
         self._observation_cache: dict[str, dict[str, Any]] = {}
 
     @property
@@ -126,7 +135,34 @@ class WeatherDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 return loc.loc_key, data
         if cached.payload and (series := cached.payload.get("uv_hourly")):
             zone = await dt_util.async_get_time_zone(cached.payload.get("timezone", "Europe/Berlin")) or UTC
-            return loc.loc_key, uv_at_time(series, zone)
+            recomputed = uv_at_time(series, zone)
+            if "air_quality_current" in cached.payload:
+                recomputed["air_quality_current"] = cached.payload["air_quality_current"]
+            return loc.loc_key, recomputed
+        return loc.loc_key, None
+
+    async def _fetch_dwd_icon(self, loc) -> tuple[str, dict | None]:
+        """Return 2 km DWD ICON-D2 15-min solar & convective metrics, cached 15 min."""
+        now = time.time()
+        cached = self._icon_cache.get(loc.loc_key)
+        position = (loc.latitude, loc.longitude)
+        if cached is None or cached.position != position:
+            cached = self._icon_cache[loc.loc_key] = _UVCacheEntry(position)
+        if now - cached.attempted_at >= DWD_ICON_SCAN_INTERVAL:
+            cached.attempted_at = now
+            data = await fetch_openmeteo_dwd_icon(self._session, *position)
+            if data:
+                cached.updated_at = now
+                cached.payload = data
+                return loc.loc_key, data
+        if cached.payload and (series := cached.payload.get("icon_minutely_15")):
+            nearest = min(series, key=lambda s: abs(s["ts"] - now))
+            if abs(nearest["ts"] - now) <= 30 * 60:
+                refreshed = {"icon_minutely_15": series}
+                for key, val in nearest.items():
+                    if key != "ts":
+                        refreshed[key] = val
+                return loc.loc_key, refreshed
         return loc.loc_key, None
 
     @staticmethod
@@ -204,13 +240,24 @@ class WeatherDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._observation_cache[url] = {"ts": time.monotonic(), "values": values, "validators": validators}
         return fresh(values)
 
+    def _station_supports_cdc(self, station_id: str, prod_key: str) -> bool:
+        """Return True if station publishes prod_key (or catalog lacks tags)."""
+        for st in self._stations:
+            if st.station_id == station_id:
+                if any(p.startswith("cdc:") for p in st.products):
+                    return f"cdc:{prod_key}" in st.products
+                return True
+        return True
+
     async def _fetch_obs(self, station_id: str) -> dict[str, float]:
         result = {}
         for base, products, ttl in (
             (DWD_CDC_10MIN, CDC_10MIN_PRODUCTS, 0),
             (DWD_CDC_HOURLY, CDC_HOURLY_PRODUCTS, HOURLY_OBS_SCAN_INTERVAL),
         ):
-            for product in products.values():
+            for prod_key, product in products.items():
+                if not self._station_supports_cdc(station_id, prod_key):
+                    continue
                 if all(field in result for field, _ in product.fields.values()):
                     continue
                 values = await self._get_observation(base, product, station_id, ttl)
@@ -223,8 +270,14 @@ class WeatherDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def _fetch_daily_data(self, station_id: str) -> dict[str, float]:
         result = {}
-        for product in CDC_DAILY_PRODUCTS.values():
-            result.update(await self._get_observation(DWD_CDC_DAILY, product, station_id, DAILY_OBS_SCAN_INTERVAL))
+        for prod_key, product in CDC_DAILY_PRODUCTS.items():
+            if not self._station_supports_cdc(station_id, prod_key):
+                continue
+            result.update(
+                await self._get_observation(
+                    DWD_CDC_DAILY, product, station_id, DAILY_OBS_SCAN_INTERVAL
+                )
+            )
         return result
 
     async def _async_update_data(self) -> dict[str, Any]:
@@ -302,7 +355,7 @@ class WeatherDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 loc_key, result = await task
                 om_results[loc_key] = result
 
-            # CAMS UV from the air-quality endpoint (hourly cadence).
+            # CAMS UV (plus piggybacked AQ current) & DWD ICON-D2 15-min solar/convective.
             uv_results: dict[str, dict | None] = {}
             if self.entry.options.get(CONF_ENABLE_UV, True):
                 uv_tasks = [
@@ -311,6 +364,16 @@ class WeatherDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 for task in asyncio.as_completed(uv_tasks):
                     loc_key, result = await task
                     uv_results[loc_key] = result
+
+            icon_results: dict[str, dict | None] = {}
+            if self.entry.options.get(CONF_ENABLE_FORECAST, True):
+                icon_tasks = [
+                    asyncio.create_task(self._fetch_dwd_icon(loc))
+                    for loc in location_specs
+                ]
+                for task in asyncio.as_completed(icon_tasks):
+                    loc_key, result = await task
+                    icon_results[loc_key] = result
 
             observation_times: list[str] = []
             updated_at = datetime.now(UTC).isoformat()
@@ -361,12 +424,39 @@ class WeatherDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     if "pressure" in om_data:
                         loc["pressure"] = om_data["pressure"]
 
+                # Merge 2 km DWD ICON-D2 15-min solar irradiance & convective metrics.
+                if icon_data := icon_results.get(loc_key):
+                    if (cached_icon := self._icon_cache.get(loc_key)) and cached_icon.updated_at is not None:
+                        source_updates["dwd_icon"] = datetime.fromtimestamp(
+                            cached_icon.updated_at, UTC
+                        ).isoformat()
+                    for icon_key in (
+                        "direct_normal_irradiance",
+                        "diffuse_radiation",
+                        "cape",
+                        "lightning_potential",
+                        "freezing_level_height",
+                    ):
+                        if icon_data.get(icon_key) is not None:
+                            loc[icon_key] = icon_data[icon_key]
+                    if loc.get("solar_radiation") is None and icon_data.get("solar_radiation") is not None:
+                        loc["solar_radiation"] = icon_data["solar_radiation"]
+                    if loc.get("precipitation") is None and icon_data.get("precipitation_icon") is not None:
+                        loc["precipitation"] = icon_data["precipitation_icon"]
+                    if loc.get("snow_rate") is None and icon_data.get("snow_rate_icon") is not None:
+                        loc["snow_rate"] = icon_data["snow_rate_icon"]
+
                 # CAMS UV (same data as the former ADS download) overrides the
-                # GFS-based UV in the forecast payload when available.
+                # GFS-based UV in the forecast payload when available, and shares
+                # the air-quality current block with the radar coordinator.
                 uv_data = uv_results.get(loc_key)
                 if uv_data:
-                    if (cached_uv := self._uv_cache.get(loc_key)) and cached_uv.updated_at is not None:
+                    cached_uv = self._uv_cache.get(loc_key)
+                    if cached_uv and cached_uv.updated_at is not None:
                         source_updates["uv"] = datetime.fromtimestamp(cached_uv.updated_at, UTC).isoformat()
+                        if "air_quality_current" in uv_data:
+                            loc["air_quality_current"] = uv_data["air_quality_current"]
+                            loc["aq_fetched_at"] = cached_uv.updated_at
                     for key in (
                         "uv_index",
                         "uv_index_clear_sky",
@@ -378,7 +468,7 @@ class WeatherDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     if uv_data.get("uv_hourly"):
                         loc["uv_hourly"] = uv_data["uv_hourly"]
 
-                # Compute condition via priority chain
+                # Compute condition via priority chain (day/night aware).
                 if "weather_code" in loc and loc["weather_code"] is not None:
                     dwd_ww = int(loc["weather_code"])
                 else:
@@ -397,6 +487,7 @@ class WeatherDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     cloud_cover=cloud_cover,
                     precipitation=precip,
                     temperature=temp,
+                    is_daytime=is_daytime_at(loc["latitude"], loc["longitude"]),
                 )
                 if dwd_ww is not None:
                     loc["weather_code_text"] = WW_CODE_TO_TEXT.get(dwd_ww)
@@ -404,10 +495,12 @@ class WeatherDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     loc["weather_code"] = om_wmo
                     loc["weather_code_text"] = OPEN_METEO_CODE_TEXT.get(om_wmo)
 
-                # rain_24h / snow_24h from Open-Meteo daily forecast (today's sum)
+                # Prefer measured DWD CDC daily RSK for rain_24h; fall back to Open-Meteo daily sum.
+                if loc.get("rain_24h_cdc") is not None:
+                    loc["rain_24h"] = loc["rain_24h_cdc"]
                 if om_data and "forecast_daily" in om_data and om_data["forecast_daily"]:
                     today_fc = om_data["forecast_daily"][0]
-                    if "precipitation" in today_fc and today_fc["precipitation"] is not None:
+                    if loc.get("rain_24h") is None and today_fc.get("precipitation") is not None:
                         loc["rain_24h"] = today_fc["precipitation"]
                     if "snowfall_sum" in today_fc and today_fc["snowfall_sum"] is not None:
                         loc["snow_24h"] = today_fc["snowfall_sum"]

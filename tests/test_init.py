@@ -66,8 +66,16 @@ def _patch_network():
             "custom_components.rainradar.weather_coordinator.fetch_openmeteo_uv",
             new=_fetch_om,
         ),
+        "fetch_dwd_icon": patch(
+            "custom_components.rainradar.weather_coordinator.fetch_openmeteo_dwd_icon",
+            new=_fetch_om,
+        ),
         "mosmix": patch(
             "custom_components.rainradar.radar_coordinator.fetch_mosmix_run",
+            new=AsyncMock(return_value=None),
+        ),
+        "mosmix_l": patch(
+            "custom_components.rainradar.radar_coordinator.fetch_mosmix_l_forecast",
             new=AsyncMock(return_value=None),
         ),
         "mosmix_stations": patch(
@@ -84,6 +92,18 @@ def _patch_network():
         ),
         "aq": patch(
             "custom_components.rainradar.radar_coordinator.fetch_openmeteo_air_quality",
+            new=_noop_data,
+        ),
+        "pollen": patch(
+            "custom_components.rainradar.radar_coordinator.fetch_dwd_pollen",
+            new=_noop_data,
+        ),
+        "thermal_stress": patch(
+            "custom_components.rainradar.radar_coordinator.fetch_dwd_thermal_stress",
+            new=_noop_data,
+        ),
+        "fire_danger": patch(
+            "custom_components.rainradar.radar_coordinator.fetch_dwd_fire_danger",
             new=_noop_data,
         ),
     }

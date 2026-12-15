@@ -7,6 +7,65 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Home Assistant and HACS show the body of the latest published GitHub release as
 the changelog, so keep the section for a release user-facing and up to date.
 
+## [0.9.2] - 2026-12-15
+
+### Added
+
+- Four opt-in data modules (off by default in the setup and options flow):
+  - **Pollen** (`enable_pollen`): DWD 8-species regional pollen risk index
+    (`pollen_risk` with 3-day species breakdown) plus CAMS 6-species
+    concentrations (`alder_pollen`, `birch_pollen`, `grass_pollen`,
+    `mugwort_pollen`, `olive_pollen`, `ragweed_pollen` in `grains/m³`).
+  - **Particulates & trace gases** (`enable_particulates`): `pm2_5`, `pm10`,
+    `nitrogen_dioxide`, `sulphur_dioxide`, `carbon_monoxide`, `ammonia`,
+    `dust` and `aerosol_optical_depth`.
+  - **Thermal stress & biowetter** (`enable_thermal_stress`): DWD perceived
+    temperature stress level (`thermal_stress`) enriched with regional
+    biowetter health advisories.
+  - **Fire danger** (`enable_fire_danger`): DWD nearest-station 1–5 forest
+    (`forest_fire_danger`, WBI) and grassland (`grassland_fire_danger`, GLFI)
+    fire danger indices with 5-day forecast attributes.
+- Single-station **DWD MOSMIX-L** enrichment merged over MOSMIX-S for true 1 h
+  precipitation probability (`R101`/`wwP`), thunderstorm/freezing-rain/snow/fog
+  probabilities (`wwT`, `wwF`, `wwS`, `wwM`), 5 cm surface temperature
+  (`T5cm`/`TG`), low-visibility probability (`VV10`), precipitation duration
+  (`DRR1`), and 6 h precipitation & wind-gust probabilities.
+- **Open-Meteo 2 km DWD ICON** 15-minute feed for shortwave, direct normal
+  (`direct_normal_irradiance`) and diffuse irradiance, 15-min precipitation and
+  snowfall rates, `cape`, `lightning_potential` and `freezing_level_height`.
+- Rich DWD WarnWetter V16 attributes (`warning_top` and `warnings` with event,
+  description, instruction, start/end, altitude bounds, `vorabInformation` and
+  inland-lake `binnenSee` alerts).
+- Additional DWD CDC daily `KL` (`RSK`, `SHK_TAG`, `FX`) and 10-minute `RR`
+  (`RWS_DAU_10`, `RWS_IND_10`) observation fields.
+- Full Home Assistant `strings.json` and English/German entity and `ENUM` state
+  translations (`weather_health`, `radar_health`, `pollen_risk`,
+  `thermal_stress`).
+
+### Changed
+
+- Unified Open-Meteo `air-quality` requests so UV, AQI, particulates and CAMS
+  pollen share one hourly fetch when UV is enabled.
+- CDC station catalog tracks per-product station coverage so unmeasured product
+  archives are skipped instead of polled.
+- 4-hour temperature forecast now overlays station MOSMIX temperatures onto the
+  Open-Meteo curve.
+- Minimum Home Assistant version bumped to `2026.12.2`; frontend card cleaned
+  up with improved button accessibility and Lit styles.
+
+### Fixed
+
+- Nighttime clear-sky conditions now resolve to `clear-night` instead of
+  `sunny` using solar elevation at the location and forecast timestamp.
+- Hourly forecasts no longer leak MOSMIX 12-hour `TN` values into
+  `native_templow`, and daily/twice-daily summaries pick the most significant
+  weather condition across the period instead of the first hour.
+- Removed the partial custom weather entity icon map so Home Assistant's full
+  condition icon set applies.
+- Open-Meteo hourly snowfall is now converted from `cm/h` to `mm/h` to match
+  `snow_rate` units, and DWD heat warning levels `50`/`51` normalize to `2`/`4`.
+- Radar-backed location sensors now track the radar coordinator's availability.
+
 ## [0.9.1] - 2026-12-12
 
 ### Fixed

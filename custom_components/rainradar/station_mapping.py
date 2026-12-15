@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime
 import logging
 import math
@@ -25,16 +26,33 @@ STATION_LIST_URLS = (
     "cloudiness/recent/N_Stundenwerte_Beschreibung_Stationen.txt",
     f"{DWD_OPENDATA}/climate_environment/CDC/observations_germany/climate/hourly/"
     "visibility/recent/VV_Stundenwerte_Beschreibung_Stationen.txt",
+    f"{DWD_OPENDATA}/climate_environment/CDC/observations_germany/climate/daily/"
+    "soil_temperature/recent/EB_Tageswerte_Beschreibung_Stationen.txt",
+    f"{DWD_OPENDATA}/climate_environment/CDC/observations_germany/climate/10_minutes/"
+    "solar/now/zehn_now_sd_Beschreibung_Stationen.txt",
 )
 
 STATION_PRODUCT_MAP = {
-    "TU_Stundenwerte_Beschreibung_Stationen.txt": {"temperature", "humidity"},
-    "FF_Stundenwerte_Beschreibung_Stationen.txt": {"wind_speed", "wind_direction"},
-    "RR_Stundenwerte_Beschreibung_Stationen.txt": {"precipitation"},
-    "KL_Tageswerte_Beschreibung_Stationen.txt": {"pressure", "sunshine_duration", "cloud_cover"},
-    "TD_Stundenwerte_Beschreibung_Stationen.txt": {"dew_point"},
-    "N_Stundenwerte_Beschreibung_Stationen.txt": {"cloud_cover"},
-    "VV_Stundenwerte_Beschreibung_Stationen.txt": {"visibility"},
+    "TU_Stundenwerte_Beschreibung_Stationen.txt": {"cdc:TU", "temperature", "humidity"},
+    "FF_Stundenwerte_Beschreibung_Stationen.txt": {"cdc:FF", "wind_speed", "wind_direction"},
+    "RR_Stundenwerte_Beschreibung_Stationen.txt": {"cdc:RR", "precipitation"},
+    "KL_Tageswerte_Beschreibung_Stationen.txt": {
+        "cdc:KL",
+        "pressure",
+        "sunshine_duration",
+        "cloud_cover",
+        "snow_depth",
+    },
+    "TD_Stundenwerte_Beschreibung_Stationen.txt": {"cdc:TD", "dew_point"},
+    "N_Stundenwerte_Beschreibung_Stationen.txt": {"cdc:N", "cloud_cover"},
+    "VV_Stundenwerte_Beschreibung_Stationen.txt": {"cdc:VV", "visibility"},
+    "EB_Tageswerte_Beschreibung_Stationen.txt": {
+        "cdc:EB",
+        "soil_temp_2cm",
+        "soil_temp_5cm",
+        "soil_temp_10cm",
+    },
+    "zehn_now_sd_Beschreibung_Stationen.txt": {"cdc:SO", "solar_radiation"},
 }
 
 _GERMANY_LAT_MIN = GERMANY_BBOX_LONLAT[1] - 0.5
@@ -63,7 +81,7 @@ class DWDStation:
 def _haversine(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     R = 6371
     d_lat = math.radians(lat2 - lat1)
-    d_lon = math.radians(lon1 - lon2)
+    d_lon = math.radians(lon2 - lon1)
     a = (
         math.sin(d_lat / 2) ** 2
         + math.cos(math.radians(lat1))
@@ -120,29 +138,39 @@ def _parse_station_line(line: str, products: set[str] | None = None) -> DWDStati
         return None
 
 
+async def _fetch_station_list(
+    session: aiohttp.ClientSession, url: str
+) -> tuple[set[str], str | None]:
+    filename = url.rsplit("/", 1)[-1]
+    products = STATION_PRODUCT_MAP.get(filename, set())
+    try:
+        async with session.get(url, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+            if resp.status != 200:
+                _LOGGER.debug("Station list %s returned %s", url, resp.status)
+                return products, None
+            raw = await resp.read()
+        return products, raw.decode("latin-1", errors="replace")
+    except Exception as exc:
+        _LOGGER.warning("Failed to fetch stations from %s: %s", url, exc)
+        return products, None
+
+
 async def fetch_stations(session: aiohttp.ClientSession) -> list[DWDStation]:
     by_id: dict[str, DWDStation] = {}
-    for url in STATION_LIST_URLS:
-        filename = url.rsplit("/", 1)[-1]
-        products = STATION_PRODUCT_MAP.get(filename, set())
-        try:
-            async with session.get(url, timeout=aiohttp.ClientTimeout(total=15)) as resp:
-                if resp.status != 200:
-                    _LOGGER.debug("Station list %s returned %s", url, resp.status)
-                    continue
-                raw = await resp.read()
-            text = raw.decode("latin-1", errors="replace")
-            for line in text.split("\n")[2:]:
-                station = _parse_station_line(line, products)
-                if station is None:
-                    continue
-                if station.station_id in by_id:
-                    by_id[station.station_id].products |= products
-                else:
-                    by_id[station.station_id] = station
-        except Exception as exc:
-            _LOGGER.warning("Failed to fetch stations from %s: %s", url, exc)
+    lists = await asyncio.gather(
+        *(_fetch_station_list(session, url) for url in STATION_LIST_URLS)
+    )
+    for products, text in lists:
+        if not text:
             continue
+        for line in text.split("\n")[2:]:
+            station = _parse_station_line(line, products)
+            if station is None:
+                continue
+            if station.station_id in by_id:
+                by_id[station.station_id].products |= products
+            else:
+                by_id[station.station_id] = station
     stations = list(by_id.values())
     _LOGGER.info("Loaded %d active DWD stations within Germany bbox", len(stations))
     return stations
